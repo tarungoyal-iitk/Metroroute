@@ -3,6 +3,7 @@
 #include "Router.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -59,15 +60,7 @@ void benchmark_landmark(
               << (dij_us / astar_us) << "x faster)\n\n";
 }
 
-int main() {
-    Graph jaipur;
-    jaipur.load_from_binary("../data/graph.bin");
-
-    KDTree kdtree;
-    kdtree.build(jaipur.nodes);
-
-    Router router(jaipur);
-
+void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& router) {
     std::vector<LandmarkPair> routes = {
         {"Jaipur Junction", 26.9196, 75.7880, "Hawa Mahal", 26.9239, 75.8267},
         {"Birla Mandir", 26.8922, 75.8154, "Amer Fort", 26.9855, 75.8513},
@@ -121,6 +114,92 @@ int main() {
               << "  Avg Dijkstra Nodes : " << (total_dij_nodes / 100) << " (" << (total_dij_us / 100.0) << " us)\n"
               << "  Avg A* Nodes       : " << (total_astar_nodes / 100) << " (" << (total_astar_us / 100.0) << " us)\n"
               << "  Avg Node Reduction : " << avg_reduction << "% fewer intersections explored\n";
+}
 
+void print_geojson_route(
+    const Graph& graph,
+    const KDTree& kdtree,
+    const Router& router,
+    double start_lat,
+    double start_lon,
+    double end_lat,
+    double end_lon,
+    const std::string& algo,
+    const std::string& mode_str
+) {
+    RoutingMode mode = (mode_str == "distance")
+        ? RoutingMode::SHORTEST_DISTANCE
+        : RoutingMode::FASTEST_TIME;
+
+    auto [start_id, start_snap_m] = kdtree.find_nearest(start_lat, start_lon);
+    auto [end_id, end_snap_m] = kdtree.find_nearest(end_lat, end_lon);
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    RouteResult res = (algo == "dijkstra")
+        ? router.find_shortest_path(start_id, end_id, mode)
+        : router.find_shortest_path_astar(start_id, end_id, mode);
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+    std::cout << std::fixed << std::setprecision(7);
+    std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{"
+              << "\"found\":" << (res.found ? "true" : "false") << ","
+              << "\"algorithm\":\"" << algo << "\","
+              << "\"mode\":\"" << mode_str << "\","
+              << "\"distance_m\":" << res.total_distance_m << ","
+              << "\"time_s\":" << res.total_time_s << ","
+              << "\"nodes_explored\":" << res.nodes_explored << ","
+              << "\"total_nodes\":" << graph.nodes.size() << ","
+              << "\"latency_us\":" << latency_us << ","
+              << "\"start_snap_m\":" << start_snap_m << ","
+              << "\"end_snap_m\":" << end_snap_m
+              << "},\"features\":[";
+
+    if (res.found && !res.path.empty()) {
+        std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\"},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[";
+        for (size_t i = 0; i < res.path.size(); ++i) {
+            const Node& node = graph.nodes[res.path[i]];
+            std::cout << "[" << node.lon << "," << node.lat << "]";
+            if (i + 1 < res.path.size()) {
+                std::cout << ",";
+            }
+        }
+        std::cout << "]}},"
+                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"origin\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
+                  << graph.nodes[start_id].lon << "," << graph.nodes[start_id].lat << "]}},"
+                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"destination\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
+                  << graph.nodes[end_id].lon << "," << graph.nodes[end_id].lat << "]}}";
+    }
+
+    std::cout << "]}\n";
+}
+
+int main(int argc, char* argv[]) {
+    Graph jaipur;
+    jaipur.load_from_binary("../data/graph.bin");
+
+    KDTree kdtree;
+    kdtree.build(jaipur.nodes);
+
+    Router router(jaipur);
+
+    if (argc == 7) {
+        double start_lat = std::stod(argv[1]);
+        double start_lon = std::stod(argv[2]);
+        double end_lat = std::stod(argv[3]);
+        double end_lon = std::stod(argv[4]);
+        std::string algo = argv[5];
+        std::string mode = argv[6];
+
+        print_geojson_route(
+            jaipur, kdtree, router,
+            start_lat, start_lon, end_lat, end_lon,
+            algo, mode
+        );
+        return 0;
+    }
+
+    run_benchmarks(jaipur, kdtree, router);
     return 0;
 }
