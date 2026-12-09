@@ -1,17 +1,28 @@
-cat << 'EOF' > README.md
 # MetroRoute
 
-High-performance C++20 and Python shortest-path routing engine built on real OpenStreetMap road networks (tested on Jaipur, India).
+High-performance C++20 and Python shortest-path routing engine built on real OpenStreetMap road networks, benchmarked on Jaipur, India (66,243 road intersections).
 
-## Roadmap & Progress
-- [x] **ETL Pipeline (`etl/`):** Extracts OpenStreetMap road networks via OSMnx and compiles them into a compact binary format (`graph.bin`).
-- [x] **CSR Graph Loader (`engine/include/Graph.hpp`):** Loads nodes and directed edges into contiguous Compressed Sparse Row arrays for cache-friendly traversal.
-- [x] **Spatial Indexing (`engine/include/KDTree.hpp`):** Flat 2D KD-Tree snapping arbitrary GPS coordinates to the nearest road intersection in microseconds.
-- [ ] **Routing Engine:** Dijkstra and A* shortest-path algorithms (fastest time & shortest distance).
-- [ ] **Visualization:** Interactive web map frontend for route inspection.
+## System Architecture
 
-## Build & Run (Ubuntu / WSL)
-```bash
-cd engine
-g++ -std=c++20 -O3 src/main.cpp -Iinclude -o router
-./router
+```text
+OpenStreetMap (OSMnx)
+        │
+        ▼
+┌───────────────────────┐
+│  etl/build_graph.py   │  Extracts drivable road graph, computes edge distances
+└───────────┬───────────┘  & travel times, serializes packed binary arrays
+            │
+            ▼
+     data/graph.bin        Custom "MTRT" binary format (zero-parse mmap/fread)
+            │
+            ▼
+┌───────────────────────┐
+│  C++20 Core Engine    │  • CSR Graph (contiguous nodes, offsets, directed edges)
+│  (--serve IPC daemon) │  • Flat 2D KD-Tree for GPS-to-intersection snapping
+└───────────┬───────────┘  • Dijkstra & Haversine A* shortest-path solvers
+            │
+            │  GeoJSON FeatureCollection (stdin / stdout pipe)
+            ▼
+┌───────────────────────┐
+│  web/server.py & UI   │  Python HTTP bridge + Leaflet Canvas map visualizing
+└───────────────────────┘  optimal routes and explored search frontiers

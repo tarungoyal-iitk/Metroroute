@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ENGINE_DIR = os.path.join(PROJECT_ROOT, "engine")
 WEB_DIR = os.path.join(PROJECT_ROOT, "web")
-ROUTER_BIN = "/tmp/router"
+ROUTER_BIN = os.environ.get("ROUTER_BIN", "/tmp/router")
 
 
 class RouterDaemon:
