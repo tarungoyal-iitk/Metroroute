@@ -169,10 +169,19 @@ void print_geojson_route(
                   << "{\"type\":\"Feature\",\"properties\":{\"role\":\"origin\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
                   << graph.nodes[start_id].lon << "," << graph.nodes[start_id].lat << "]}},"
                   << "{\"type\":\"Feature\",\"properties\":{\"role\":\"destination\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
-                  << graph.nodes[end_id].lon << "," << graph.nodes[end_id].lat << "]}}";
+                  << graph.nodes[end_id].lon << "," << graph.nodes[end_id].lat << "]}},"
+                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
+        for (size_t i = 0; i < res.explored_nodes.size(); ++i) {
+            const Node& node = graph.nodes[res.explored_nodes[i]];
+            std::cout << "[" << node.lon << "," << node.lat << "]";
+            if (i + 1 < res.explored_nodes.size()) {
+                std::cout << ",";
+            }
+        }
+        std::cout << "]}}";
     }
 
-    std::cout << "]}\n";
+    std::cout << "]}" << std::endl;
 }
 
 int main(int argc, char* argv[]) {
@@ -183,6 +192,24 @@ int main(int argc, char* argv[]) {
     kdtree.build(jaipur.nodes);
 
     Router router(jaipur);
+
+    if (argc == 2 && std::string(argv[1]) == "--serve") {
+        double start_lat = 0.0;
+        double start_lon = 0.0;
+        double end_lat = 0.0;
+        double end_lon = 0.0;
+        std::string algo;
+        std::string mode;
+
+        while (std::cin >> start_lat >> start_lon >> end_lat >> end_lon >> algo >> mode) {
+            print_geojson_route(
+                jaipur, kdtree, router,
+                start_lat, start_lon, end_lat, end_lon,
+                algo, mode
+            );
+        }
+        return 0;
+    }
 
     if (argc == 7) {
         double start_lat = std::stod(argv[1]);

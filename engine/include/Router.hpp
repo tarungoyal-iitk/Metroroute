@@ -22,6 +22,7 @@ struct RouteResult {
     double total_distance_m = 0.0;
     double total_time_s = 0.0;
     uint32_t nodes_explored = 0;
+    std::vector<uint32_t> explored_nodes;
 };
 
 class Router {
@@ -59,7 +60,8 @@ private:
         uint32_t end_node,
         const std::vector<uint32_t>& parent,
         RoutingMode mode,
-        uint32_t explored
+        uint32_t explored,
+        std::vector<uint32_t>&& explored_nodes
     ) const {
         constexpr double INF = std::numeric_limits<double>::infinity();
         constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
@@ -98,7 +100,7 @@ private:
         }
 
         std::reverse(path.begin(), path.end());
-        return {true, std::move(path), total_distance_m, total_time_s, explored};
+        return {true, std::move(path), total_distance_m, total_time_s, explored, std::move(explored_nodes)};
     }
 
 public:
@@ -133,6 +135,7 @@ public:
 
         std::vector<double> dist(n, INF);
         std::vector<uint32_t> parent(n, NONE);
+        std::vector<uint32_t> explored_nodes;
 
         using State = std::pair<double, uint32_t>;
         std::priority_queue<State, std::vector<State>, std::greater<State>> pq;
@@ -151,6 +154,7 @@ public:
             }
 
             ++explored;
+            explored_nodes.push_back(u);
 
             if (u == end_node) {
                 break;
@@ -172,10 +176,10 @@ public:
         }
 
         if (dist[end_node] == INF) {
-            return {false, {}, 0.0, 0.0, explored};
+            return {false, {}, 0.0, 0.0, explored, std::move(explored_nodes)};
         }
 
-        return reconstruct_path(end_node, parent, mode, explored);
+        return reconstruct_path(end_node, parent, mode, explored, std::move(explored_nodes));
     }
 
     RouteResult find_shortest_path_astar(
@@ -194,6 +198,7 @@ public:
         std::vector<double> g_score(n, INF);
         std::vector<uint32_t> parent(n, NONE);
         std::vector<uint8_t> closed(n, 0);
+        std::vector<uint32_t> explored_nodes;
 
         using State = std::pair<double, uint32_t>;
         std::priority_queue<State, std::vector<State>, std::greater<State>> pq;
@@ -213,6 +218,7 @@ public:
 
             closed[u] = 1;
             ++explored;
+            explored_nodes.push_back(u);
 
             if (u == end_node) {
                 break;
@@ -241,9 +247,9 @@ public:
         }
 
         if (g_score[end_node] == INF) {
-            return {false, {}, 0.0, 0.0, explored};
+            return {false, {}, 0.0, 0.0, explored, std::move(explored_nodes)};
         }
 
-        return reconstruct_path(end_node, parent, mode, explored);
+        return reconstruct_path(end_node, parent, mode, explored, std::move(explored_nodes));
     }
 };

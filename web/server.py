@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -8,6 +9,38 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ENGINE_DIR = os.path.join(PROJECT_ROOT, "engine")
 WEB_DIR = os.path.join(PROJECT_ROOT, "web")
 ROUTER_BIN = "/tmp/router"
+
+
+class RouterDaemon:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self._start()
+
+    def _start(self):
+        self.proc = subprocess.Popen(
+            [ROUTER_BIN, "--serve"],
+            cwd=ENGINE_DIR,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def query(self, start_lat, start_lon, end_lat, end_lon, algo, mode):
+        line = f"{start_lat} {start_lon} {end_lat} {end_lon} {algo} {mode}\n"
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+            response = self.proc.stdout.readline()
+            if not response:
+                raise RuntimeError("Router daemon returned empty response")
+            return response
+
+
+daemon = RouterDaemon()
 
 
 class MetroRouteHandler(SimpleHTTPRequestHandler):
@@ -23,10 +56,10 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
 
     def handle_route_api(self, params):
         try:
-            start_lat = str(float(params["start_lat"][0]))
-            start_lon = str(float(params["start_lon"][0]))
-            end_lat = str(float(params["end_lat"][0]))
-            end_lon = str(float(params["end_lon"][0]))
+            start_lat = float(params["start_lat"][0])
+            start_lon = float(params["start_lon"][0])
+            end_lat = float(params["end_lat"][0])
+            end_lon = float(params["end_lon"][0])
             algo = params.get("algo", ["astar"])[0]
             mode = params.get("mode", ["time"])[0]
 
@@ -35,18 +68,12 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
             if mode not in ("time", "distance"):
                 mode = "time"
 
-            proc = subprocess.run(
-                [ROUTER_BIN, start_lat, start_lon, end_lat, end_lon, algo, mode],
-                cwd=ENGINE_DIR,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+            payload = daemon.query(start_lat, start_lon, end_lat, end_lon, algo, mode)
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(proc.stdout.encode("utf-8"))
+            self.wfile.write(payload.encode("utf-8"))
 
         except Exception as exc:
             self.send_response(400)
@@ -57,5 +84,5 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", 8000), MetroRouteHandler)
-    print("MetroRoute server running at http://localhost:8000")
+    print("MetroRoute persistent daemon running at http://localhost:8000")
     server.serve_forever()
