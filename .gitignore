@@ -3,3 +3,6 @@ venv/
 etl/cache/
 engine/router
 *.exe
+
+.vscode/
+cache/
