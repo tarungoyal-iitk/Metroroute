@@ -15,7 +15,10 @@
       top: 16px;
       right: 16px;
       z-index: 1000;
-      width: 330px;
+      width: 345px;
+      max-height: calc(100vh - 32px);
+      display: flex;
+      flex-direction: column;
       background: rgba(17, 24, 39, 0.94);
       color: #f9fafb;
       padding: 18px;
@@ -55,12 +58,48 @@
       border-top: 1px solid #374151;
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 10px;
+      gap: 8px;
     }
     .stat-box { background: #1f2937; padding: 8px 10px; border-radius: 8px; }
     .stat-label { font-size: 11px; color: #9ca3af; }
-    .stat-val { font-size: 15px; font-weight: 700; color: #60a5fa; margin-top: 2px; }
-    .hint { font-size: 11px; color: #9ca3af; margin-top: 12px; line-height: 1.4; }
+    .stat-val { font-size: 14px; font-weight: 700; color: #60a5fa; margin-top: 2px; }
+    .directions-header {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid #374151;
+      font-size: 12px;
+      font-weight: 600;
+      color: #d1d5db;
+      margin-bottom: 6px;
+    }
+    .directions-list {
+      overflow-y: auto;
+      max-height: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 4px;
+    }
+    .step-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      background: #1f2937;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .step-icon {
+      font-size: 15px;
+      line-height: 1.2;
+      min-width: 18px;
+      text-align: center;
+      color: #60a5fa;
+    }
+    .step-body { flex: 1; }
+    .step-title { color: #f3f4f6; font-weight: 500; line-height: 1.3; }
+    .step-meta { color: #9ca3af; font-size: 11px; margin-top: 2px; }
+    .hint { font-size: 11px; color: #9ca3af; margin-top: 10px; line-height: 1.4; }
   </style>
 </head>
 <body>
@@ -115,6 +154,9 @@
       </div>
     </div>
 
+    <div class="directions-header" id="directionsHeader">Turn-by-Turn Directions</div>
+    <div class="directions-list" id="directionsList"></div>
+
     <div class="hint" id="statusHint">
       Click anywhere on the Jaipur map to set a new Origin, then click again for Destination.
     </div>
@@ -134,6 +176,49 @@
     let routeLayer = null;
     let exploredLayer = null;
     let lastGeoJson = null;
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    function formatStepDist(meters) {
+      return meters >= 1000 ? `${(meters / 1000).toFixed(2)} km` : `${Math.round(meters)} m`;
+    }
+
+    function renderDirections(steps) {
+      const list = document.getElementById("directionsList");
+      const header = document.getElementById("directionsHeader");
+      list.innerHTML = "";
+
+      if (!steps || steps.length === 0) {
+        header.textContent = "Turn-by-Turn Directions";
+        return;
+      }
+
+      header.textContent = `Turn-by-Turn Directions (${steps.length} steps)`;
+      for (const step of steps) {
+        const div = document.createElement("div");
+        div.className = "step-item";
+
+        const title = step.street
+          ? `${escapeHtml(step.maneuver)} onto <strong>${escapeHtml(step.street)}</strong>`
+          : escapeHtml(step.maneuver);
+        const meta = step.distance_m > 0
+          ? `${formatStepDist(step.distance_m)} · ${(step.time_s / 60).toFixed(1)} min`
+          : "Destination reached";
+
+        div.innerHTML = `
+          <div class="step-icon">${escapeHtml(step.icon)}</div>
+          <div class="step-body">
+            <div class="step-title">${title}</div>
+            <div class="step-meta">${meta}</div>
+          </div>
+        `;
+        list.appendChild(div);
+      }
+    }
 
     function renderLayers() {
       if (routeLayer) {
@@ -189,6 +274,7 @@
 
       if (!lastGeoJson.properties || !lastGeoJson.properties.found) {
         renderLayers();
+        renderDirections([]);
         document.getElementById("statusHint").textContent = "No connected road path found between these points.";
         return;
       }
@@ -199,6 +285,7 @@
       document.getElementById("statNodes").textContent = `${p.nodes_explored} / ${p.total_nodes}`;
       document.getElementById("statLatency").textContent = `${p.latency_us.toFixed(0)} us`;
 
+      renderDirections(p.directions);
       renderLayers();
       if (fitMap && routeLayer) {
         map.fitBounds(routeLayer.getBounds(), { padding: [60, 60] });

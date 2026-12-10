@@ -1,3 +1,4 @@
+#include "Directions.hpp"
 #include "Graph.hpp"
 #include "KDTree.hpp"
 #include "Router.hpp"
@@ -143,7 +144,10 @@ void print_geojson_route(
     double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
     std::vector<Node> polyline;
+    std::vector<DirectionStep> steps;
+
     if (res.found) {
+        steps = build_directions(graph, res.path, res.path_edges);
         if (res.path_edges.empty()) {
             polyline.push_back(graph.nodes[start_id]);
             polyline.push_back(graph.nodes[end_id]);
@@ -184,8 +188,21 @@ void print_geojson_route(
               << "\"route_vertices\":" << polyline.size() << ","
               << "\"latency_us\":" << latency_us << ","
               << "\"start_snap_m\":" << start_snap_m << ","
-              << "\"end_snap_m\":" << end_snap_m
-              << "},\"features\":[";
+              << "\"end_snap_m\":" << end_snap_m << ","
+              << "\"directions\":[";
+
+    for (size_t i = 0; i < steps.size(); ++i) {
+        std::cout << "{\"maneuver\":\"" << json_escape(steps[i].maneuver) << "\","
+                  << "\"icon\":\"" << json_escape(steps[i].icon) << "\","
+                  << "\"street\":\"" << json_escape(steps[i].street) << "\","
+                  << "\"distance_m\":" << std::setprecision(1) << steps[i].distance_m << ","
+                  << "\"time_s\":" << steps[i].time_s << std::setprecision(7) << "}";
+        if (i + 1 < steps.size()) {
+            std::cout << ",";
+        }
+    }
+
+    std::cout << "]},\"features\":[";
 
     if (res.found && !polyline.empty()) {
         std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\"},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[";
