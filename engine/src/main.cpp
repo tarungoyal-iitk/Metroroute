@@ -142,6 +142,36 @@ void print_geojson_route(
 
     double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
+    std::vector<Node> polyline;
+    if (res.found) {
+        if (res.path_edges.empty()) {
+            polyline.push_back(graph.nodes[start_id]);
+            polyline.push_back(graph.nodes[end_id]);
+        } else {
+            for (size_t e_idx = 0; e_idx < res.path_edges.size(); ++e_idx) {
+                const Edge& edge = graph.edges[res.path_edges[e_idx]];
+                if (edge.geom_count > 0 &&
+                    static_cast<size_t>(edge.geom_offset) + edge.geom_count <= graph.geom_points.size()) {
+                    for (uint16_t k = 0; k < edge.geom_count; ++k) {
+                        const Node& pt = graph.geom_points[edge.geom_offset + k];
+                        if (!polyline.empty() &&
+                            std::abs(polyline.back().lat - pt.lat) < 1e-7 &&
+                            std::abs(polyline.back().lon - pt.lon) < 1e-7) {
+                            continue;
+                        }
+                        polyline.push_back(pt);
+                    }
+                } else {
+                    uint32_t u = res.path[e_idx];
+                    if (polyline.empty()) {
+                        polyline.push_back(graph.nodes[u]);
+                    }
+                    polyline.push_back(graph.nodes[edge.target]);
+                }
+            }
+        }
+    }
+
     std::cout << std::fixed << std::setprecision(7);
     std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{"
               << "\"found\":" << (res.found ? "true" : "false") << ","
@@ -151,17 +181,17 @@ void print_geojson_route(
               << "\"time_s\":" << res.total_time_s << ","
               << "\"nodes_explored\":" << res.nodes_explored << ","
               << "\"total_nodes\":" << graph.nodes.size() << ","
+              << "\"route_vertices\":" << polyline.size() << ","
               << "\"latency_us\":" << latency_us << ","
               << "\"start_snap_m\":" << start_snap_m << ","
               << "\"end_snap_m\":" << end_snap_m
               << "},\"features\":[";
 
-    if (res.found && !res.path.empty()) {
+    if (res.found && !polyline.empty()) {
         std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\"},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[";
-        for (size_t i = 0; i < res.path.size(); ++i) {
-            const Node& node = graph.nodes[res.path[i]];
-            std::cout << "[" << node.lon << "," << node.lat << "]";
-            if (i + 1 < res.path.size()) {
+        for (size_t i = 0; i < polyline.size(); ++i) {
+            std::cout << "[" << polyline[i].lon << "," << polyline[i].lat << "]";
+            if (i + 1 < polyline.size()) {
                 std::cout << ",";
             }
         }

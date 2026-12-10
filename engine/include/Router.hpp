@@ -19,6 +19,7 @@ enum class RoutingMode {
 struct RouteResult {
     bool found = false;
     std::vector<uint32_t> path;
+    std::vector<uint32_t> path_edges;
     double total_distance_m = 0.0;
     double total_time_s = 0.0;
     uint32_t nodes_explored = 0;
@@ -67,6 +68,7 @@ private:
         constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
 
         std::vector<uint32_t> path;
+        std::vector<uint32_t> path_edges;
         double total_distance_m = 0.0;
         double total_time_s = 0.0;
 
@@ -76,6 +78,7 @@ private:
             uint32_t prev = parent[curr];
             if (prev != NONE) {
                 double best_weight = INF;
+                uint32_t best_edge_idx = NONE;
                 float chosen_dist = 0.0f;
                 float chosen_time = 0.0f;
 
@@ -87,12 +90,16 @@ private:
                             : static_cast<double>(edge.distance_m);
                         if (w < best_weight) {
                             best_weight = w;
+                            best_edge_idx = e;
                             chosen_dist = edge.distance_m;
                             chosen_time = edge.travel_time_s;
                         }
                     }
                 }
 
+                if (best_edge_idx != NONE) {
+                    path_edges.push_back(best_edge_idx);
+                }
                 total_distance_m += chosen_dist;
                 total_time_s += chosen_time;
             }
@@ -100,7 +107,16 @@ private:
         }
 
         std::reverse(path.begin(), path.end());
-        return {true, std::move(path), total_distance_m, total_time_s, explored, std::move(explored_nodes)};
+        std::reverse(path_edges.begin(), path_edges.end());
+        return {
+            true,
+            std::move(path),
+            std::move(path_edges),
+            total_distance_m,
+            total_time_s,
+            explored,
+            std::move(explored_nodes)
+        };
     }
 
 public:
@@ -176,7 +192,7 @@ public:
         }
 
         if (dist[end_node] == INF) {
-            return {false, {}, 0.0, 0.0, explored, std::move(explored_nodes)};
+            return {false, {}, {}, 0.0, 0.0, explored, std::move(explored_nodes)};
         }
 
         return reconstruct_path(end_node, parent, mode, explored, std::move(explored_nodes));
@@ -247,7 +263,7 @@ public:
         }
 
         if (g_score[end_node] == INF) {
-            return {false, {}, 0.0, 0.0, explored, std::move(explored_nodes)};
+            return {false, {}, {}, 0.0, 0.0, explored, std::move(explored_nodes)};
         }
 
         return reconstruct_path(end_node, parent, mode, explored, std::move(explored_nodes));
