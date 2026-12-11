@@ -118,6 +118,46 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
               << "  Avg State Reduction : " << avg_reduction << "% fewer edge transitions explored\n";
 }
 
+std::vector<Node> build_polyline(
+    const Graph& graph,
+    uint32_t start_id,
+    uint32_t end_id,
+    const RouteResult& res
+) {
+    std::vector<Node> polyline;
+    if (!res.found) {
+        return polyline;
+    }
+    if (res.path_edges.empty()) {
+        polyline.push_back(graph.nodes[start_id]);
+        polyline.push_back(graph.nodes[end_id]);
+        return polyline;
+    }
+
+    for (size_t e_idx = 0; e_idx < res.path_edges.size(); ++e_idx) {
+        const Edge& edge = graph.edges[res.path_edges[e_idx]];
+        if (edge.geom_count > 0 &&
+            static_cast<size_t>(edge.geom_offset) + edge.geom_count <= graph.geom_points.size()) {
+            for (uint16_t k = 0; k < edge.geom_count; ++k) {
+                const Node& pt = graph.geom_points[edge.geom_offset + k];
+                if (!polyline.empty() &&
+                    std::abs(polyline.back().lat - pt.lat) < 1e-7 &&
+                    std::abs(polyline.back().lon - pt.lon) < 1e-7) {
+                    continue;
+                }
+                polyline.push_back(pt);
+            }
+        } else {
+            uint32_t u = res.path[e_idx];
+            if (polyline.empty()) {
+                polyline.push_back(graph.nodes[u]);
+            }
+            polyline.push_back(graph.nodes[edge.target]);
+        }
+    }
+    return polyline;
+}
+
 void print_geojson_route(
     const Graph& graph,
     const KDTree& kdtree,
@@ -133,99 +173,102 @@ void print_geojson_route(
     RoutingMode mode = (mode_str == "distance")
         ? RoutingMode::SHORTEST_DISTANCE
         : RoutingMode::FASTEST_TIME;
+    const bool use_astar = (algo != "dijkstra");
 
     auto [start_id, start_snap_m] = kdtree.find_nearest(start_lat, start_lon);
     auto [end_id, end_snap_m] = kdtree.find_nearest(end_lat, end_lon);
 
     auto t0 = std::chrono::high_resolution_clock::now();
-    RouteResult res = (algo == "dijkstra")
-        ? router.find_shortest_path(start_id, end_id, mode, use_turn_penalties)
-        : router.find_shortest_path_astar(start_id, end_id, mode, use_turn_penalties);
+    std::vector<RouteResult> routes = router.find_alternative_routes(
+        start_id, end_id, mode, use_turn_penalties, use_astar, 3
+    );
     auto t1 = std::chrono::high_resolution_clock::now();
 
     double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    const bool found = !routes.empty() && routes[0].found;
 
-    std::vector<Node> polyline;
-    std::vector<DirectionStep> steps;
+    std::vector<std::vector<Node>> polylines(routes.size());
+    std::vector<std::vector<DirectionStep>> all_steps(routes.size());
+    uint32_t total_states_explored = 0;
 
-    if (res.found) {
-        steps = build_directions(graph, res.path, res.path_edges);
-        if (res.path_edges.empty()) {
-            polyline.push_back(graph.nodes[start_id]);
-            polyline.push_back(graph.nodes[end_id]);
-        } else {
-            for (size_t e_idx = 0; e_idx < res.path_edges.size(); ++e_idx) {
-                const Edge& edge = graph.edges[res.path_edges[e_idx]];
-                if (edge.geom_count > 0 &&
-                    static_cast<size_t>(edge.geom_offset) + edge.geom_count <= graph.geom_points.size()) {
-                    for (uint16_t k = 0; k < edge.geom_count; ++k) {
-                        const Node& pt = graph.geom_points[edge.geom_offset + k];
-                        if (!polyline.empty() &&
-                            std::abs(polyline.back().lat - pt.lat) < 1e-7 &&
-                            std::abs(polyline.back().lon - pt.lon) < 1e-7) {
-                            continue;
-                        }
-                        polyline.push_back(pt);
-                    }
-                } else {
-                    uint32_t u = res.path[e_idx];
-                    if (polyline.empty()) {
-                        polyline.push_back(graph.nodes[u]);
-                    }
-                    polyline.push_back(graph.nodes[edge.target]);
-                }
-            }
-        }
+    for (size_t r = 0; r < routes.size(); ++r) {
+        polylines[r] = build_polyline(graph, start_id, end_id, routes[r]);
+        all_steps[r] = build_directions(graph, routes[r].path, routes[r].path_edges);
+        total_states_explored += routes[r].nodes_explored;
     }
 
     std::cout << std::fixed << std::setprecision(7);
     std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{"
-              << "\"found\":" << (res.found ? "true" : "false") << ","
+              << "\"found\":" << (found ? "true" : "false") << ","
               << "\"algorithm\":\"" << algo << "\","
               << "\"mode\":\"" << mode_str << "\","
               << "\"turn_penalties\":" << (use_turn_penalties ? "true" : "false") << ","
-              << "\"distance_m\":" << res.total_distance_m << ","
-              << "\"time_s\":" << res.total_time_s << ","
-              << "\"turn_penalty_s\":" << res.total_turn_penalty_s << ","
-              << "\"nodes_explored\":" << res.nodes_explored << ","
+              << "\"distance_m\":" << (found ? routes[0].total_distance_m : 0.0) << ","
+              << "\"time_s\":" << (found ? routes[0].total_time_s : 0.0) << ","
+              << "\"turn_penalty_s\":" << (found ? routes[0].total_turn_penalty_s : 0.0) << ","
+              << "\"nodes_explored\":" << total_states_explored << ","
               << "\"total_nodes\":" << graph.edges.size() << ","
-              << "\"route_vertices\":" << polyline.size() << ","
               << "\"latency_us\":" << latency_us << ","
               << "\"start_snap_m\":" << start_snap_m << ","
               << "\"end_snap_m\":" << end_snap_m << ","
-              << "\"directions\":[";
+              << "\"routes\":[";
 
-    for (size_t i = 0; i < steps.size(); ++i) {
-        std::cout << "{\"maneuver\":\"" << json_escape(steps[i].maneuver) << "\","
-                  << "\"icon\":\"" << json_escape(steps[i].icon) << "\","
-                  << "\"street\":\"" << json_escape(steps[i].street) << "\","
-                  << "\"distance_m\":" << std::setprecision(1) << steps[i].distance_m << ","
-                  << "\"time_s\":" << steps[i].time_s << std::setprecision(7) << "}";
-        if (i + 1 < steps.size()) {
+    for (size_t r = 0; r < routes.size(); ++r) {
+        const std::string label = (r == 0)
+            ? (mode == RoutingMode::FASTEST_TIME ? "Fastest" : "Shortest")
+            : ("Alternative " + std::to_string(r));
+
+        std::cout << "{\"index\":" << r << ","
+                  << "\"label\":\"" << label << "\","
+                  << "\"distance_m\":" << std::setprecision(2) << routes[r].total_distance_m << ","
+                  << "\"time_s\":" << routes[r].total_time_s << ","
+                  << "\"turn_penalty_s\":" << routes[r].total_turn_penalty_s << ","
+                  << "\"nodes_explored\":" << routes[r].nodes_explored << ","
+                  << "\"directions\":[";
+
+        for (size_t i = 0; i < all_steps[r].size(); ++i) {
+            std::cout << "{\"maneuver\":\"" << json_escape(all_steps[r][i].maneuver) << "\","
+                      << "\"icon\":\"" << json_escape(all_steps[r][i].icon) << "\","
+                      << "\"street\":\"" << json_escape(all_steps[r][i].street) << "\","
+                      << "\"distance_m\":" << std::setprecision(1) << all_steps[r][i].distance_m << ","
+                      << "\"time_s\":" << all_steps[r][i].time_s << "}";
+            if (i + 1 < all_steps[r].size()) {
+                std::cout << ",";
+            }
+        }
+        std::cout << std::setprecision(7) << "]}";
+        if (r + 1 < routes.size()) {
             std::cout << ",";
         }
     }
 
     std::cout << "]},\"features\":[";
 
-    if (res.found && !polyline.empty()) {
-        std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\"},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[";
-        for (size_t i = 0; i < polyline.size(); ++i) {
-            std::cout << "[" << polyline[i].lon << "," << polyline[i].lat << "]";
-            if (i + 1 < polyline.size()) {
-                std::cout << ",";
+    if (found) {
+        for (size_t r = 0; r < routes.size(); ++r) {
+            if (polylines[r].empty()) {
+                continue;
             }
+            std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\",\"route_index\":" << r
+                      << "},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[";
+            for (size_t i = 0; i < polylines[r].size(); ++i) {
+                std::cout << "[" << polylines[r][i].lon << "," << polylines[r][i].lat << "]";
+                if (i + 1 < polylines[r].size()) {
+                    std::cout << ",";
+                }
+            }
+            std::cout << "]}},";
         }
-        std::cout << "]}},"
-                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"origin\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
+
+        std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"origin\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
                   << graph.nodes[start_id].lon << "," << graph.nodes[start_id].lat << "]}},"
                   << "{\"type\":\"Feature\",\"properties\":{\"role\":\"destination\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
                   << graph.nodes[end_id].lon << "," << graph.nodes[end_id].lat << "]}},"
                   << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
-        for (size_t i = 0; i < res.explored_nodes.size(); ++i) {
-            const Node& node = graph.nodes[res.explored_nodes[i]];
+        for (size_t i = 0; i < routes[0].explored_nodes.size(); ++i) {
+            const Node& node = graph.nodes[routes[0].explored_nodes[i]];
             std::cout << "[" << node.lon << "," << node.lat << "]";
-            if (i + 1 < res.explored_nodes.size()) {
+            if (i + 1 < routes[0].explored_nodes.size()) {
                 std::cout << ",";
             }
         }
