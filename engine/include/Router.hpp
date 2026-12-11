@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <queue>
 #include <unordered_set>
 #include <utility>
@@ -389,5 +390,107 @@ public:
         }
 
         return results;
+    }
+
+    std::vector<size_t> optimize_waypoint_order(
+        const std::vector<uint32_t>& waypoint_nodes,
+        RoutingMode mode = RoutingMode::FASTEST_TIME,
+        bool use_turn_penalties = true
+    ) const {
+        const size_t k = waypoint_nodes.size();
+        std::vector<size_t> identity(k);
+        std::iota(identity.begin(), identity.end(), 0);
+        if (k <= 2) {
+            return identity;
+        }
+
+        constexpr double UNREACHABLE = 1e15;
+        std::vector<std::vector<double>> cost(k, std::vector<double>(k, UNREACHABLE));
+
+        for (size_t i = 0; i < k; ++i) {
+            cost[i][i] = 0.0;
+            for (size_t j = 0; j < k; ++j) {
+                if (i == j) {
+                    continue;
+                }
+                RouteResult leg = find_shortest_path_astar(
+                    waypoint_nodes[i], waypoint_nodes[j], mode, use_turn_penalties
+                );
+                if (leg.found) {
+                    cost[i][j] = (mode == RoutingMode::FASTEST_TIME)
+                        ? leg.total_time_s
+                        : leg.total_distance_m;
+                }
+            }
+        }
+
+        auto tour_cost = [&](const std::vector<size_t>& ord) {
+            double total = 0.0;
+            for (size_t s = 0; s + 1 < ord.size(); ++s) {
+                total += cost[ord[s]][ord[s + 1]];
+            }
+            return total;
+        };
+
+        std::vector<size_t> order;
+        order.reserve(k);
+        order.push_back(0);
+        std::vector<uint8_t> visited(k, 0);
+        visited[0] = 1;
+
+        for (size_t step = 1; step < k; ++step) {
+            size_t curr = order.back();
+            size_t best_next = 0;
+            double best_c = UNREACHABLE * 2.0;
+            for (size_t cand = 1; cand < k; ++cand) {
+                if (!visited[cand] && cost[curr][cand] < best_c) {
+                    best_c = cost[curr][cand];
+                    best_next = cand;
+                }
+            }
+            visited[best_next] = 1;
+            order.push_back(best_next);
+        }
+
+        double best_total = tour_cost(order);
+        bool improved = true;
+
+        while (improved) {
+            improved = false;
+
+            for (size_t i = 1; i + 1 < k; ++i) {
+                for (size_t j = i + 1; j < k; ++j) {
+                    std::vector<size_t> cand = order;
+                    std::reverse(cand.begin() + static_cast<std::ptrdiff_t>(i),
+                                 cand.begin() + static_cast<std::ptrdiff_t>(j + 1));
+                    double c = tour_cost(cand);
+                    if (c + 1e-6 < best_total) {
+                        order = std::move(cand);
+                        best_total = c;
+                        improved = true;
+                    }
+                }
+            }
+
+            for (size_t i = 1; i < k; ++i) {
+                for (size_t j = 1; j < k; ++j) {
+                    if (i == j) {
+                        continue;
+                    }
+                    std::vector<size_t> cand = order;
+                    size_t val = cand[i];
+                    cand.erase(cand.begin() + static_cast<std::ptrdiff_t>(i));
+                    cand.insert(cand.begin() + static_cast<std::ptrdiff_t>(j), val);
+                    double c = tour_cost(cand);
+                    if (c + 1e-6 < best_total) {
+                        order = std::move(cand);
+                        best_total = c;
+                        improved = true;
+                    }
+                }
+            }
+        }
+
+        return order;
     }
 };

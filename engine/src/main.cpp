@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -158,44 +159,125 @@ std::vector<Node> build_polyline(
     return polyline;
 }
 
-void print_geojson_route(
+void print_geojson_multistop(
     const Graph& graph,
     const KDTree& kdtree,
     const Router& router,
-    double start_lat,
-    double start_lon,
-    double end_lat,
-    double end_lon,
+    const std::vector<Node>& waypoints,
     const std::string& algo,
     const std::string& mode_str,
-    bool use_turn_penalties
+    bool use_turn_penalties,
+    bool optimize_order
 ) {
+    if (waypoints.size() < 2) {
+        std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{\"found\":false},\"features\":[]}" << std::endl;
+        return;
+    }
+
     RoutingMode mode = (mode_str == "distance")
         ? RoutingMode::SHORTEST_DISTANCE
         : RoutingMode::FASTEST_TIME;
     const bool use_astar = (algo != "dijkstra");
 
-    auto [start_id, start_snap_m] = kdtree.find_nearest(start_lat, start_lon);
-    auto [end_id, end_snap_m] = kdtree.find_nearest(end_lat, end_lon);
+    std::vector<uint32_t> wp_nodes(waypoints.size());
+    for (size_t i = 0; i < waypoints.size(); ++i) {
+        auto [nid, snap_m] = kdtree.find_nearest(waypoints[i].lat, waypoints[i].lon);
+        wp_nodes[i] = nid;
+    }
 
     auto t0 = std::chrono::high_resolution_clock::now();
-    std::vector<RouteResult> routes = router.find_alternative_routes(
-        start_id, end_id, mode, use_turn_penalties, use_astar, 3
-    );
-    auto t1 = std::chrono::high_resolution_clock::now();
 
-    double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-    const bool found = !routes.empty() && routes[0].found;
-
-    std::vector<std::vector<Node>> polylines(routes.size());
-    std::vector<std::vector<DirectionStep>> all_steps(routes.size());
-    uint32_t total_states_explored = 0;
-
-    for (size_t r = 0; r < routes.size(); ++r) {
-        polylines[r] = build_polyline(graph, start_id, end_id, routes[r]);
-        all_steps[r] = build_directions(graph, routes[r].path, routes[r].path_edges);
-        total_states_explored += routes[r].nodes_explored;
+    std::vector<size_t> order(waypoints.size());
+    std::iota(order.begin(), order.end(), 0);
+    if (optimize_order && waypoints.size() >= 3) {
+        order = router.optimize_waypoint_order(wp_nodes, mode, use_turn_penalties);
     }
+
+    std::vector<RouteResult> routes;
+    std::vector<std::vector<Node>> polylines;
+    std::vector<std::vector<DirectionStep>> all_steps;
+    std::vector<uint32_t> combined_explored;
+    uint32_t total_states_explored = 0;
+    bool found = false;
+
+    if (waypoints.size() == 2) {
+        routes = router.find_alternative_routes(
+            wp_nodes[0], wp_nodes[1], mode, use_turn_penalties, use_astar, 3
+        );
+        found = !routes.empty() && routes[0].found;
+        polylines.resize(routes.size());
+        all_steps.resize(routes.size());
+        for (size_t r = 0; r < routes.size(); ++r) {
+            polylines[r] = build_polyline(graph, wp_nodes[0], wp_nodes[1], routes[r]);
+            all_steps[r] = build_directions(graph, routes[r].path, routes[r].path_edges);
+            total_states_explored += routes[r].nodes_explored;
+        }
+        if (found) {
+            combined_explored = routes[0].explored_nodes;
+        }
+    } else {
+        RouteResult combined;
+        combined.found = true;
+        std::vector<Node> full_poly;
+        std::vector<DirectionStep> full_steps;
+
+        for (size_t leg = 0; leg + 1 < order.size(); ++leg) {
+            uint32_t u = wp_nodes[order[leg]];
+            uint32_t v = wp_nodes[order[leg + 1]];
+
+            RouteResult leg_res = use_astar
+                ? router.find_shortest_path_astar(u, v, mode, use_turn_penalties)
+                : router.find_shortest_path(u, v, mode, use_turn_penalties);
+
+            if (!leg_res.found) {
+                combined.found = false;
+                break;
+            }
+
+            combined.total_distance_m += leg_res.total_distance_m;
+            combined.total_time_s += leg_res.total_time_s;
+            combined.total_turn_penalty_s += leg_res.total_turn_penalty_s;
+            combined.nodes_explored += leg_res.nodes_explored;
+            combined_explored.insert(
+                combined_explored.end(),
+                leg_res.explored_nodes.begin(),
+                leg_res.explored_nodes.end()
+            );
+
+            std::vector<Node> leg_poly = build_polyline(graph, u, v, leg_res);
+            for (const Node& pt : leg_poly) {
+                if (!full_poly.empty() &&
+                    std::abs(full_poly.back().lat - pt.lat) < 1e-7 &&
+                    std::abs(full_poly.back().lon - pt.lon) < 1e-7) {
+                    continue;
+                }
+                full_poly.push_back(pt);
+            }
+
+            std::vector<DirectionStep> leg_steps = build_directions(
+                graph, leg_res.path, leg_res.path_edges
+            );
+            if (!leg_steps.empty()) {
+                if (leg + 2 < order.size()) {
+                    leg_steps.back().maneuver = "Arrive at Stop " + std::to_string(leg + 2);
+                } else {
+                    leg_steps.back().maneuver = "Arrive at final destination";
+                }
+                full_steps.insert(full_steps.end(), leg_steps.begin(), leg_steps.end());
+            }
+        }
+
+        found = combined.found;
+        if (found) {
+            total_states_explored = combined.nodes_explored;
+            routes.push_back(std::move(combined));
+            polylines.push_back(std::move(full_poly));
+            all_steps.push_back(std::move(full_steps));
+        }
+    }
+
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
     std::cout << std::fixed << std::setprecision(7);
     std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{"
@@ -203,20 +285,36 @@ void print_geojson_route(
               << "\"algorithm\":\"" << algo << "\","
               << "\"mode\":\"" << mode_str << "\","
               << "\"turn_penalties\":" << (use_turn_penalties ? "true" : "false") << ","
+              << "\"optimized\":" << ((optimize_order && waypoints.size() >= 3) ? "true" : "false") << ","
+              << "\"waypoint_count\":" << waypoints.size() << ","
+              << "\"waypoint_order\":[";
+
+    for (size_t i = 0; i < order.size(); ++i) {
+        std::cout << order[i];
+        if (i + 1 < order.size()) {
+            std::cout << ",";
+        }
+    }
+
+    std::cout << "],"
               << "\"distance_m\":" << (found ? routes[0].total_distance_m : 0.0) << ","
               << "\"time_s\":" << (found ? routes[0].total_time_s : 0.0) << ","
               << "\"turn_penalty_s\":" << (found ? routes[0].total_turn_penalty_s : 0.0) << ","
               << "\"nodes_explored\":" << total_states_explored << ","
               << "\"total_nodes\":" << graph.edges.size() << ","
               << "\"latency_us\":" << latency_us << ","
-              << "\"start_snap_m\":" << start_snap_m << ","
-              << "\"end_snap_m\":" << end_snap_m << ","
               << "\"routes\":[";
 
     for (size_t r = 0; r < routes.size(); ++r) {
-        const std::string label = (r == 0)
-            ? (mode == RoutingMode::FASTEST_TIME ? "Fastest" : "Shortest")
-            : ("Alternative " + std::to_string(r));
+        std::string label;
+        if (waypoints.size() > 2) {
+            label = (optimize_order ? "Optimized Tour (" : "Multi-Stop (") +
+                    std::to_string(waypoints.size()) + " stops)";
+        } else {
+            label = (r == 0)
+                ? (mode == RoutingMode::FASTEST_TIME ? "Fastest" : "Shortest")
+                : ("Alternative " + std::to_string(r));
+        }
 
         std::cout << "{\"index\":" << r << ","
                   << "\"label\":\"" << label << "\","
@@ -260,15 +358,20 @@ void print_geojson_route(
             std::cout << "]}},";
         }
 
-        std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"origin\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
-                  << graph.nodes[start_id].lon << "," << graph.nodes[start_id].lat << "]}},"
-                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"destination\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
-                  << graph.nodes[end_id].lon << "," << graph.nodes[end_id].lat << "]}},"
-                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
-        for (size_t i = 0; i < routes[0].explored_nodes.size(); ++i) {
-            const Node& node = graph.nodes[routes[0].explored_nodes[i]];
+        for (size_t s = 0; s < order.size(); ++s) {
+            uint32_t nid = wp_nodes[order[s]];
+            std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"waypoint\",\"stop_number\":"
+                      << (s + 1) << ",\"total_stops\":" << order.size()
+                      << ",\"original_index\":" << order[s]
+                      << "},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
+                      << graph.nodes[nid].lon << "," << graph.nodes[nid].lat << "]}},";
+        }
+
+        std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
+        for (size_t i = 0; i < combined_explored.size(); ++i) {
+            const Node& node = graph.nodes[combined_explored[i]];
             std::cout << "[" << node.lon << "," << node.lat << "]";
-            if (i + 1 < routes[0].explored_nodes.size()) {
+            if (i + 1 < combined_explored.size()) {
                 std::cout << ",";
             }
         }
@@ -288,37 +391,43 @@ int main(int argc, char* argv[]) {
     Router router(jaipur);
 
     if (argc == 2 && std::string(argv[1]) == "--serve") {
-        double start_lat = 0.0;
-        double start_lon = 0.0;
-        double end_lat = 0.0;
-        double end_lon = 0.0;
-        std::string algo;
-        std::string mode;
-        int turns_flag = 1;
-
-        while (std::cin >> start_lat >> start_lon >> end_lat >> end_lon >> algo >> mode >> turns_flag) {
-            print_geojson_route(
-                jaipur, kdtree, router,
-                start_lat, start_lon, end_lat, end_lon,
-                algo, mode, turns_flag != 0
-            );
+        std::string cmd;
+        while (std::cin >> cmd) {
+            if (cmd == "ROUTE") {
+                std::string algo;
+                std::string mode;
+                int turns_flag = 1;
+                int optimize_flag = 0;
+                size_t num_waypoints = 0;
+                if (!(std::cin >> algo >> mode >> turns_flag >> optimize_flag >> num_waypoints)) {
+                    break;
+                }
+                std::vector<Node> waypoints(num_waypoints);
+                for (size_t i = 0; i < num_waypoints; ++i) {
+                    std::cin >> waypoints[i].lat >> waypoints[i].lon;
+                }
+                print_geojson_multistop(
+                    jaipur, kdtree, router,
+                    waypoints, algo, mode,
+                    turns_flag != 0, optimize_flag != 0
+                );
+            }
         }
         return 0;
     }
 
     if (argc == 7 || argc == 8) {
-        double start_lat = std::stod(argv[1]);
-        double start_lon = std::stod(argv[2]);
-        double end_lat = std::stod(argv[3]);
-        double end_lon = std::stod(argv[4]);
+        std::vector<Node> waypoints = {
+            {std::stod(argv[1]), std::stod(argv[2])},
+            {std::stod(argv[3]), std::stod(argv[4])}
+        };
         std::string algo = argv[5];
         std::string mode = argv[6];
         bool use_turns = (argc == 8) ? (std::stoi(argv[7]) != 0) : true;
 
-        print_geojson_route(
+        print_geojson_multistop(
             jaipur, kdtree, router,
-            start_lat, start_lon, end_lat, end_lon,
-            algo, mode, use_turns
+            waypoints, algo, mode, use_turns, false
         );
         return 0;
     }

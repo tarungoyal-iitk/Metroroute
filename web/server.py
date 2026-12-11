@@ -27,8 +27,9 @@ class RouterDaemon:
             bufsize=1,
         )
 
-    def query(self, start_lat, start_lon, end_lat, end_lon, algo, mode, turns):
-        line = f"{start_lat} {start_lon} {end_lat} {end_lon} {algo} {mode} {turns}\n"
+    def query(self, waypoints, algo, mode, turns, optimize):
+        wp_str = " ".join(f"{lat} {lon}" for lat, lon in waypoints)
+        line = f"ROUTE {algo} {mode} {turns} {optimize} {len(waypoints)} {wp_str}\n"
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
@@ -56,20 +57,34 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
 
     def handle_route_api(self, params):
         try:
-            start_lat = float(params["start_lat"][0])
-            start_lon = float(params["start_lon"][0])
-            end_lat = float(params["end_lat"][0])
-            end_lon = float(params["end_lon"][0])
+            if "waypoints" in params:
+                waypoints = []
+                for item in params["waypoints"][0].split(";"):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    lat_s, lon_s = item.split(",")
+                    waypoints.append((float(lat_s), float(lon_s)))
+            else:
+                waypoints = [
+                    (float(params["start_lat"][0]), float(params["start_lon"][0])),
+                    (float(params["end_lat"][0]), float(params["end_lon"][0])),
+                ]
+
+            if len(waypoints) < 2:
+                raise ValueError("At least 2 waypoints are required")
+
             algo = params.get("algo", ["astar"])[0]
             mode = params.get("mode", ["time"])[0]
             turns = 1 if params.get("turns", ["1"])[0] == "1" else 0
+            optimize = 1 if params.get("optimize", ["0"])[0] == "1" else 0
 
             if algo not in ("astar", "dijkstra"):
                 algo = "astar"
             if mode not in ("time", "distance"):
                 mode = "time"
 
-            payload = daemon.query(start_lat, start_lon, end_lat, end_lon, algo, mode, turns)
+            payload = daemon.query(waypoints, algo, mode, turns, optimize)
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

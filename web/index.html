@@ -15,65 +15,101 @@
       top: 16px;
       right: 16px;
       z-index: 1000;
-      width: 355px;
+      width: 365px;
       max-height: calc(100vh - 32px);
       display: flex;
       flex-direction: column;
       background: rgba(17, 24, 39, 0.94);
       color: #f9fafb;
-      padding: 18px;
+      padding: 16px;
       border-radius: 12px;
       box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
       backdrop-filter: blur(8px);
     }
-    .panel h1 { font-size: 18px; font-weight: 700; margin-bottom: 4px; }
-    .subtitle { font-size: 12px; color: #9ca3af; margin-bottom: 14px; }
-    .row { display: flex; gap: 8px; margin-bottom: 10px; }
+    .panel h1 { font-size: 18px; font-weight: 700; margin-bottom: 3px; }
+    .subtitle { font-size: 12px; color: #9ca3af; margin-bottom: 12px; }
+    .row { display: flex; gap: 8px; margin-bottom: 8px; }
     select, button {
       width: 100%;
-      padding: 8px 10px;
+      padding: 7px 10px;
       border-radius: 8px;
       border: 1px solid #374151;
       background: #1f2937;
       color: #f9fafb;
-      font-size: 13px;
+      font-size: 12.5px;
       cursor: pointer;
     }
     button.primary { background: #2563eb; border-color: #2563eb; font-weight: 600; }
     button.primary:hover { background: #1d4ed8; }
+    button.secondary { width: auto; padding: 7px 12px; background: #374151; }
+    button.secondary:hover { background: #4b5563; }
+    .waypoints-box {
+      background: #1f2937;
+      border: 1px solid #374151;
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 8px;
+      max-height: 118px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .wp-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: #e5e7eb;
+      gap: 6px;
+    }
+    .wp-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .wp-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .wp-remove {
+      width: auto;
+      padding: 1px 6px;
+      font-size: 11px;
+      background: transparent;
+      border: none;
+      color: #9ca3af;
+    }
+    .wp-remove:hover { color: #f87171; }
     .toggle-row {
       display: flex;
       align-items: center;
       gap: 8px;
-      margin-top: 8px;
+      margin-top: 6px;
       font-size: 12px;
       color: #d1d5db;
       cursor: pointer;
       user-select: none;
     }
-    .toggle-row input { accent-color: #3b82f6; width: 15px; height: 15px; cursor: pointer; }
-    .route-options {
-      display: flex;
-      gap: 6px;
-      margin-top: 12px;
-    }
+    .toggle-row input { accent-color: #3b82f6; width: 14px; height: 14px; cursor: pointer; }
+    .route-options { display: flex; gap: 6px; margin-top: 10px; }
     .route-card {
       flex: 1;
       background: #1f2937;
       border: 1px solid #374151;
       border-radius: 8px;
-      padding: 7px 8px;
+      padding: 6px 8px;
       cursor: pointer;
       text-align: left;
-      transition: border-color 0.15s, background 0.15s;
     }
     .route-card:hover { border-color: #60a5fa; }
-    .route-card.active {
-      border-color: #3b82f6;
-      background: rgba(37, 99, 235, 0.22);
-    }
+    .route-card.active { border-color: #3b82f6; background: rgba(37, 99, 235, 0.22); }
     .route-card-title { font-size: 11px; font-weight: 700; color: #f3f4f6; }
-    .route-card-time { font-size: 13px; font-weight: 700; color: #60a5fa; margin-top: 2px; }
+    .route-card-time { font-size: 12.5px; font-weight: 700; color: #60a5fa; margin-top: 1px; }
     .route-card-dist { font-size: 10px; color: #9ca3af; }
     .stats {
       margin-top: 10px;
@@ -81,15 +117,15 @@
       border-top: 1px solid #374151;
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 8px;
+      gap: 7px;
     }
-    .stat-box { background: #1f2937; padding: 8px 10px; border-radius: 8px; }
-    .stat-label { font-size: 11px; color: #9ca3af; }
-    .stat-val { font-size: 14px; font-weight: 700; color: #60a5fa; margin-top: 2px; }
+    .stat-box { background: #1f2937; padding: 7px 9px; border-radius: 8px; }
+    .stat-label { font-size: 10.5px; color: #9ca3af; }
+    .stat-val { font-size: 13.5px; font-weight: 700; color: #60a5fa; margin-top: 2px; }
     .stat-sub { font-size: 10px; color: #9ca3af; margin-top: 1px; }
     .directions-header {
-      margin-top: 12px;
-      padding-top: 10px;
+      margin-top: 10px;
+      padding-top: 8px;
       border-top: 1px solid #374151;
       font-size: 12px;
       font-weight: 600;
@@ -98,32 +134,39 @@
     }
     .directions-list {
       overflow-y: auto;
-      max-height: 185px;
+      max-height: 155px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
       padding-right: 4px;
     }
     .step-item {
       display: flex;
       align-items: flex-start;
-      gap: 10px;
+      gap: 9px;
       background: #1f2937;
-      padding: 8px 10px;
+      padding: 7px 9px;
       border-radius: 8px;
-      font-size: 12px;
+      font-size: 11.5px;
     }
-    .step-icon {
-      font-size: 15px;
-      line-height: 1.2;
-      min-width: 18px;
-      text-align: center;
-      color: #60a5fa;
-    }
+    .step-icon { font-size: 14px; line-height: 1.2; min-width: 16px; text-align: center; color: #60a5fa; }
     .step-body { flex: 1; }
     .step-title { color: #f3f4f6; font-weight: 500; line-height: 1.3; }
-    .step-meta { color: #9ca3af; font-size: 11px; margin-top: 2px; }
-    .hint { font-size: 11px; color: #9ca3af; margin-top: 10px; line-height: 1.4; }
+    .step-meta { color: #9ca3af; font-size: 10.5px; margin-top: 2px; }
+    .hint { font-size: 11px; color: #9ca3af; margin-top: 8px; line-height: 1.35; }
+    .stop-pin {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 12px;
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+    }
   </style>
 </head>
 <body>
@@ -131,15 +174,17 @@
 
   <div class="panel">
     <h1>MetroRoute Jaipur</h1>
-    <div class="subtitle">Multi-Path Edge-Expanded C++20 Engine</div>
+    <div class="subtitle">Multi-Stop TSP &amp; Edge-Expanded C++20 Engine</div>
 
     <div class="row">
       <select id="preset">
-        <option value="26.9196,75.7880,26.9239,75.8267">Jaipur Junction → Hawa Mahal</option>
-        <option value="26.8922,75.8154,26.9855,75.8513">Birla Mandir → Amer Fort</option>
-        <option value="26.8289,75.8056,26.9373,75.8155">Jaipur Airport → Nahargarh Fort</option>
+        <option value="26.9196,75.7880;26.9239,75.8267">Jaipur Junction → Hawa Mahal (2 stops)</option>
+        <option value="26.8922,75.8154;26.9855,75.8513">Birla Mandir → Amer Fort (2 stops)</option>
+        <option value="26.8289,75.8056;26.9855,75.8513;26.9239,75.8267;26.8922,75.8154">4-Stop Jaipur Heritage Tour</option>
       </select>
     </div>
+
+    <div class="waypoints-box" id="waypointsBox"></div>
 
     <div class="row">
       <select id="algo">
@@ -152,7 +197,15 @@
       </select>
     </div>
 
-    <button class="primary" id="routeBtn">Compute Routes</button>
+    <div class="row">
+      <button class="primary" id="routeBtn">Compute Route</button>
+      <button class="secondary" id="clearBtn">Clear Stops</button>
+    </div>
+
+    <label class="toggle-row">
+      <input type="checkbox" id="optimizeStops" />
+      <span>Optimize Stop Order (2-opt TSP Solver)</span>
+    </label>
 
     <label class="toggle-row">
       <input type="checkbox" id="turnPenalties" checked />
@@ -177,11 +230,11 @@
         <div class="stat-sub" id="statTurnDelay"></div>
       </div>
       <div class="stat-box">
-        <div class="stat-label">Total States Explored</div>
+        <div class="stat-label">States Explored</div>
         <div class="stat-val" id="statNodes">—</div>
       </div>
       <div class="stat-box">
-        <div class="stat-label">C++ Latency (All Paths)</div>
+        <div class="stat-label">C++ Latency</div>
         <div class="stat-val" id="statLatency">—</div>
       </div>
     </div>
@@ -190,23 +243,25 @@
     <div class="directions-list" id="directionsList"></div>
 
     <div class="hint" id="statusHint">
-      Click anywhere on the Jaipur map to set a new Origin, then click again for Destination.
+      Click anywhere on the Jaipur map to add another stop (up to 10 stops).
     </div>
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    const map = L.map("map", { preferCanvas: true }).setView([26.9196, 75.8050], 13);
+    const map = L.map("map", { preferCanvas: true }).setView([26.9196, 75.8050], 12);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap contributors",
       maxZoom: 19
     }).addTo(map);
 
-    let startLatLng = L.latLng(26.9196, 75.7880);
-    let endLatLng = L.latLng(26.9239, 75.8267);
-    let nextClickSetsOrigin = true;
+    let waypoints = [
+      { lat: 26.9196, lng: 75.7880, name: "Jaipur Junction" },
+      { lat: 26.9239, lng: 75.8267, name: "Hawa Mahal" }
+    ];
     let routeLayer = null;
     let altRoutesLayer = null;
+    let markersLayer = null;
     let exploredLayer = null;
     let lastGeoJson = null;
     let selectedRouteIndex = 0;
@@ -215,6 +270,42 @@
       return str.replace(/[&<>"']/g, m => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[m]));
+    }
+
+    function stopColor(idx, total) {
+      if (idx === 0) return "#10b981";
+      if (idx === total - 1) return "#ef4444";
+      return "#8b5cf6";
+    }
+
+    function renderWaypointsBox() {
+      const box = document.getElementById("waypointsBox");
+      box.innerHTML = "";
+      waypoints.forEach((wp, idx) => {
+        const row = document.createElement("div");
+        row.className = "wp-item";
+        const color = stopColor(idx, Math.max(waypoints.length, 2));
+        const label = wp.name || `Stop ${idx + 1} (${wp.lat.toFixed(4)}, ${wp.lng.toFixed(4)})`;
+        row.innerHTML = `
+          <span class="wp-badge" style="background:${color}">${idx + 1}</span>
+          <span class="wp-label">${escapeHtml(label)}</span>
+          <button type="button" class="wp-remove" title="Remove stop">×</button>
+        `;
+        row.querySelector(".wp-remove").addEventListener("click", () => {
+          waypoints.splice(idx, 1);
+          renderWaypointsBox();
+          if (waypoints.length >= 2) {
+            fetchRoute(false);
+          } else {
+            lastGeoJson = null;
+            renderLayers();
+            renderRouteCards();
+            renderDirections([]);
+            document.getElementById("statusHint").textContent = "Add at least 2 stops on the map to compute a route.";
+          }
+        });
+        box.appendChild(row);
+      });
     }
 
     function formatStepDist(meters) {
@@ -262,7 +353,7 @@
           : escapeHtml(step.maneuver);
         const meta = step.distance_m > 0
           ? `${formatStepDist(step.distance_m)} · ${(step.time_s / 60).toFixed(1)} min`
-          : "Destination reached";
+          : "Waypoint reached";
 
         div.innerHTML = `
           <div class="step-icon">${escapeHtml(step.icon)}</div>
@@ -298,19 +389,23 @@
     }
 
     function renderLayers() {
-      if (routeLayer) {
-        map.removeLayer(routeLayer);
-        routeLayer = null;
-      }
-      if (altRoutesLayer) {
-        map.removeLayer(altRoutesLayer);
-        altRoutesLayer = null;
-      }
-      if (exploredLayer) {
-        map.removeLayer(exploredLayer);
-        exploredLayer = null;
-      }
+      if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+      if (altRoutesLayer) { map.removeLayer(altRoutesLayer); altRoutesLayer = null; }
+      if (markersLayer) { map.removeLayer(markersLayer); markersLayer = null; }
+      if (exploredLayer) { map.removeLayer(exploredLayer); exploredLayer = null; }
+
       if (!lastGeoJson || !lastGeoJson.properties || !lastGeoJson.properties.found) {
+        markersLayer = L.layerGroup().addTo(map);
+        waypoints.forEach((wp, idx) => {
+          const color = stopColor(idx, Math.max(waypoints.length, 2));
+          const icon = L.divIcon({
+            className: "",
+            html: `<div class="stop-pin" style="background:${color}">${idx + 1}</div>`,
+            iconSize: [24, 24],
+            iconAnchor: [12, 12]
+          });
+          L.marker([wp.lat, wp.lng], { icon }).addTo(markersLayer);
+        });
         return;
       }
 
@@ -333,12 +428,7 @@
         f => f.properties.role === "route" && f.properties.route_index !== selectedRouteIndex
       );
       altRoutesLayer = L.geoJSON(altFeatures, {
-        style: () => ({
-          color: "#94a3b8",
-          weight: 4,
-          opacity: 0.65,
-          dashArray: "8, 8"
-        }),
+        style: () => ({ color: "#94a3b8", weight: 4, opacity: 0.65, dashArray: "8, 8" }),
         onEachFeature: (feature, layer) => {
           layer.on("click", (e) => {
             L.DomEvent.stopPropagation(e);
@@ -348,30 +438,40 @@
       }).addTo(map);
 
       const primaryFeatures = lastGeoJson.features.filter(
-        f => f.properties.role === "origin" ||
-             f.properties.role === "destination" ||
-             (f.properties.role === "route" && f.properties.route_index === selectedRouteIndex)
+        f => f.properties.role === "route" && f.properties.route_index === selectedRouteIndex
       );
       routeLayer = L.geoJSON(primaryFeatures, {
-        style: () => ({ color: algo === "astar" ? "#3b82f6" : "#f59e0b", weight: 5, opacity: 0.95 }),
+        style: () => ({ color: algo === "astar" ? "#3b82f6" : "#f59e0b", weight: 5, opacity: 0.95 })
+      }).addTo(map);
+
+      const wpFeatures = lastGeoJson.features.filter(f => f.properties.role === "waypoint");
+      markersLayer = L.geoJSON(wpFeatures, {
         pointToLayer: (feature, latlng) => {
-          const isOrigin = feature.properties.role === "origin";
-          return L.circleMarker(latlng, {
-            radius: 7,
-            fillColor: isOrigin ? "#10b981" : "#ef4444",
-            color: "#ffffff",
-            weight: 2,
-            fillOpacity: 1
+          const num = feature.properties.stop_number;
+          const total = feature.properties.total_stops;
+          const color = stopColor(num - 1, total);
+          const icon = L.divIcon({
+            className: "",
+            html: `<div class="stop-pin" style="background:${color}">${num}</div>`,
+            iconSize: [24, 24],
+            iconAnchor: [12, 12]
           });
+          return L.marker(latlng, { icon });
         }
       }).addTo(map);
     }
 
     async function fetchRoute(fitMap = false) {
+      if (waypoints.length < 2) {
+        renderLayers();
+        return;
+      }
       const algo = document.getElementById("algo").value;
       const mode = document.getElementById("mode").value;
       const turns = document.getElementById("turnPenalties").checked ? "1" : "0";
-      const url = `/api/route?start_lat=${startLatLng.lat}&start_lon=${startLatLng.lng}&end_lat=${endLatLng.lat}&end_lon=${endLatLng.lng}&algo=${algo}&mode=${mode}&turns=${turns}`;
+      const optimize = document.getElementById("optimizeStops").checked ? "1" : "0";
+      const wpParam = waypoints.map(w => `${w.lat},${w.lng}`).join(";");
+      const url = `/api/route?waypoints=${encodeURIComponent(wpParam)}&algo=${algo}&mode=${mode}&turns=${turns}&optimize=${optimize}`;
 
       const res = await fetch(url);
       lastGeoJson = await res.json();
@@ -381,8 +481,14 @@
         renderLayers();
         renderRouteCards();
         renderDirections([]);
-        document.getElementById("statusHint").textContent = "No connected road path found between these points.";
+        document.getElementById("statusHint").textContent = "No connected road path found between one or more stops.";
         return;
+      }
+
+      if (lastGeoJson.properties.optimized && Array.isArray(lastGeoJson.properties.waypoint_order)) {
+        const order = lastGeoJson.properties.waypoint_order;
+        waypoints = order.map(idx => waypoints[idx]);
+        renderWaypointsBox();
       }
 
       selectRoute(0);
@@ -393,32 +499,48 @@
     }
 
     map.on("click", (e) => {
-      if (nextClickSetsOrigin) {
-        startLatLng = e.latlng;
-        nextClickSetsOrigin = false;
-        document.getElementById("statusHint").textContent = "Origin set. Click anywhere on the map for Destination.";
-      } else {
-        endLatLng = e.latlng;
-        nextClickSetsOrigin = true;
-        document.getElementById("statusHint").textContent = "Destination set. Click again to pick a new Origin.";
+      if (waypoints.length >= 10) {
+        document.getElementById("statusHint").textContent = "Maximum of 10 stops reached. Remove a stop or Clear Stops.";
+        return;
+      }
+      waypoints.push({ lat: e.latlng.lat, lng: e.latlng.lng, name: "" });
+      renderWaypointsBox();
+      if (waypoints.length >= 2) {
         fetchRoute(false);
+      } else {
+        renderLayers();
+        document.getElementById("statusHint").textContent = "Stop 1 set. Click anywhere on the map to add Stop 2.";
       }
     });
 
     document.getElementById("preset").addEventListener("change", (e) => {
-      const [lat1, lon1, lat2, lon2] = e.target.value.split(",").map(Number);
-      startLatLng = L.latLng(lat1, lon1);
-      endLatLng = L.latLng(lat2, lon2);
-      nextClickSetsOrigin = true;
+      const pairs = e.target.value.split(";").map(p => {
+        const [lat, lng] = p.split(",").map(Number);
+        return { lat, lng, name: "" };
+      });
+      waypoints = pairs;
+      renderWaypointsBox();
       fetchRoute(true);
+    });
+
+    document.getElementById("clearBtn").addEventListener("click", () => {
+      waypoints = [];
+      lastGeoJson = null;
+      renderWaypointsBox();
+      renderLayers();
+      renderRouteCards();
+      renderDirections([]);
+      document.getElementById("statusHint").textContent = "All stops cleared. Click on the map to set Stop 1.";
     });
 
     document.getElementById("algo").addEventListener("change", () => fetchRoute(false));
     document.getElementById("mode").addEventListener("change", () => fetchRoute(false));
     document.getElementById("turnPenalties").addEventListener("change", () => fetchRoute(false));
+    document.getElementById("optimizeStops").addEventListener("change", () => fetchRoute(false));
     document.getElementById("routeBtn").addEventListener("click", () => fetchRoute(true));
     document.getElementById("showExplored").addEventListener("change", renderLayers);
 
+    renderWaypointsBox();
     fetchRoute(true);
   </script>
 </body>
