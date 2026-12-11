@@ -1,0 +1,315 @@
+#include "Directions.hpp"
+#include "Graph.hpp"
+#include "KDTree.hpp"
+#include "Router.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <numbers>
+#include <numeric>
+#include <random>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+static int g_checks_passed = 0;
+static int g_checks_failed = 0;
+
+#define CHECK(cond, msg)                                                                 \
+    do {                                                                                 \
+        if (cond) {                                                                      \
+            ++g_checks_passed;                                                           \
+        } else {                                                                         \
+            ++g_checks_failed;                                                           \
+            std::cerr << "  [FAIL] Line " << __LINE__ << ": " << (msg) << "\n";          \
+        }                                                                                \
+    } while (false)
+
+static double ref_haversine_m(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) {
+    constexpr double EARTH_RADIUS_M = 6371000.0;
+    constexpr double DEG_TO_RAD = std::numbers::pi / 180.0;
+
+    const double lat1 = lat1_deg * DEG_TO_RAD;
+    const double lat2 = lat2_deg * DEG_TO_RAD;
+    const double dlat = (lat2_deg - lat1_deg) * DEG_TO_RAD;
+    const double dlon = (lon2_deg - lon1_deg) * DEG_TO_RAD;
+
+    const double s1 = std::sin(dlat * 0.5);
+    const double s2 = std::sin(dlon * 0.5);
+    const double h = s1 * s1 + std::cos(lat1) * std::cos(lat2) * s2 * s2;
+    return 2.0 * EARTH_RADIUS_M * std::asin(std::min(1.0, std::sqrt(h)));
+}
+
+void test_mtrt_v2_integrity(const Graph& graph) {
+    std::cout << "[1/6] Testing MTRT v2 binary & CSR graph integrity...\n";
+
+    CHECK(!graph.nodes.empty(), "Graph must contain at least one intersection node");
+    CHECK(!graph.edges.empty(), "Graph must contain at least one directed edge");
+    CHECK(!graph.geom_points.empty(), "MTRT v2 must contain curved geometry vertices");
+    CHECK(!graph.string_pool.empty(), "MTRT v2 must contain street name string pool");
+    CHECK(graph.offsets.size() == graph.nodes.size() + 1, "CSR offsets size must equal V + 1");
+    CHECK(graph.offsets.front() == 0, "CSR offsets[0] must be 0");
+    CHECK(graph.offsets.back() == graph.edges.size(), "CSR offsets[V] must equal E");
+
+    bool offsets_monotonic = true;
+    for (size_t i = 0; i < graph.nodes.size(); ++i) {
+        if (graph.offsets[i] > graph.offsets[i + 1]) {
+            offsets_monotonic = false;
+            break;
+        }
+    }
+    CHECK(offsets_monotonic, "CSR offsets must be non-decreasing");
+
+    bool edges_valid = true;
+    size_t named_edges = 0;
+    for (const Edge& e : graph.edges) {
+        if (e.target >= graph.nodes.size() ||
+            e.distance_m <= 0.0f ||
+            e.travel_time_s <= 0.0f ||
+            static_cast<size_t>(e.geom_offset) + e.geom_count > graph.geom_points.size() ||
+            e.name_offset >= graph.string_pool.size()) {
+            edges_valid = false;
+            break;
+        }
+        std::string_view name = graph.street_name(e.name_offset);
+        if (!name.empty() && name != "Unnamed Road") {
+            ++named_edges;
+        }
+    }
+    CHECK(edges_valid, "All edge targets, weights, geometry slices, and string offsets must be in bounds");
+    CHECK(named_edges > 0, "At least some edges must resolve to real Jaipur street names");
+}
+
+void test_kdtree_exactness(const Graph& graph, const KDTree& kdtree) {
+    std::cout << "[2/6] Testing 2D KD-Tree nearest-neighbor exactness against brute force...\n";
+
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<double> lat_dist(26.82, 26.99);
+    std::uniform_real_distribution<double> lon_dist(75.73, 75.87);
+
+    for (int q = 0; q < 50; ++q) {
+        const double qlat = lat_dist(rng);
+        const double qlon = lon_dist(rng);
+
+        auto [kd_id, kd_dist] = kdtree.find_nearest(qlat, qlon);
+
+        double best_dist = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < graph.nodes.size(); ++i) {
+            double d = ref_haversine_m(qlat, qlon, graph.nodes[i].lat, graph.nodes[i].lon);
+            if (d < best_dist) {
+                best_dist = d;
+            }
+        }
+
+        CHECK(kd_id < graph.nodes.size(), "KD-Tree must return a valid node index");
+        CHECK(std::abs(kd_dist - best_dist) < 1e-3, "KD-Tree distance must match brute-force minimum");
+    }
+}
+
+void test_bearing_and_turn_classification() {
+    std::cout << "[3/6] Testing spherical compass bearings and turn maneuver classification...\n";
+
+    const Node origin{26.9000, 75.8000};
+    const Node north{26.9100, 75.8000};
+    const Node east{26.9000, 75.8100};
+    const Node south{26.8900, 75.8000};
+    const Node west{26.9000, 75.7900};
+
+    const double b_north = compute_bearing(origin, north);
+    const double b_east = compute_bearing(origin, east);
+    const double b_south = compute_bearing(origin, south);
+    const double b_west = compute_bearing(origin, west);
+
+    CHECK(b_north < 0.5 || b_north > 359.5, "Due north bearing must be ~0 deg");
+    CHECK(std::abs(b_east - 90.0) < 0.5, "Due east bearing must be ~90 deg");
+    CHECK(std::abs(b_south - 180.0) < 0.5, "Due south bearing must be ~180 deg");
+    CHECK(std::abs(b_west - 270.0) < 0.5, "Due west bearing must be ~270 deg");
+
+    CHECK(classify_turn(0.0, 10.0).first == "Continue straight", "10 deg delta must be straight");
+    CHECK(classify_turn(350.0, 10.0).first == "Continue straight", "350->10 wrap-around must be straight");
+    CHECK(classify_turn(0.0, 35.0).first == "Slight right", "+35 deg delta must be slight right");
+    CHECK(classify_turn(0.0, 90.0).first == "Turn right", "+90 deg delta must be turn right");
+    CHECK(classify_turn(0.0, 150.0).first == "Sharp right", "+150 deg delta must be sharp right");
+    CHECK(classify_turn(0.0, 325.0).first == "Slight left", "-35 deg delta must be slight left");
+    CHECK(classify_turn(0.0, 270.0).first == "Turn left", "-90 deg delta must be turn left");
+    CHECK(classify_turn(0.0, 210.0).first == "Sharp left", "-150 deg delta must be sharp left");
+}
+
+void test_edge_based_optimality_and_continuity(const Graph& graph, const Router& router) {
+    std::cout << "[4/6] Testing edge-based A* vs. Dijkstra optimality and path continuity...\n";
+
+    std::mt19937 rng(2026);
+    std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(graph.nodes.size() - 1));
+
+    int tested = 0;
+    while (tested < 40) {
+        uint32_t u = dist(rng);
+        uint32_t v = dist(rng);
+        if (u == v) {
+            continue;
+        }
+
+        RoutingMode mode = (tested % 2 == 0) ? RoutingMode::FASTEST_TIME : RoutingMode::SHORTEST_DISTANCE;
+        RouteResult dij = router.find_shortest_path(u, v, mode, true);
+        if (!dij.found) {
+            continue;
+        }
+        RouteResult astar = router.find_shortest_path_astar(u, v, mode, true);
+
+        CHECK(astar.found, "A* must find a route whenever Dijkstra finds one");
+        CHECK(std::abs(dij.total_time_s - astar.total_time_s) < 1e-4,
+              "Edge-based A* total time must match Dijkstra");
+        CHECK(std::abs(dij.total_distance_m - astar.total_distance_m) < 1e-3,
+              "Edge-based A* total distance must match Dijkstra");
+        CHECK(astar.path.size() == astar.path_edges.size() + 1,
+              "path.size() must equal path_edges.size() + 1");
+        CHECK(astar.path.front() == u && astar.path.back() == v,
+              "Path endpoints must match origin and destination");
+
+        bool chain_valid = true;
+        for (size_t i = 0; i < astar.path_edges.size(); ++i) {
+            uint32_t from = astar.path[i];
+            uint32_t to = astar.path[i + 1];
+            uint32_t e_idx = astar.path_edges[i];
+            if (e_idx < graph.offsets[from] || e_idx >= graph.offsets[from + 1] ||
+                graph.edges[e_idx].target != to) {
+                chain_valid = false;
+                break;
+            }
+        }
+        CHECK(chain_valid, "Every edge in path_edges must connect consecutive path nodes");
+
+        std::vector<DirectionStep> steps = build_directions(graph, astar.path, astar.path_edges);
+        CHECK(steps.size() >= 2, "Directions must contain at least start and arrival steps");
+        if (steps.size() >= 2) {
+            CHECK(steps.front().maneuver.rfind("Head ", 0) == 0,
+                  "First maneuver must start with 'Head '");
+            CHECK(steps.back().maneuver == "Arrive at destination",
+                  "Final maneuver must be 'Arrive at destination'");
+        }
+
+        ++tested;
+    }
+}
+
+void test_alternative_routes(const Graph& graph, const KDTree& kdtree, const Router& router) {
+    std::cout << "[5/6] Testing iterative edge-penalized alternative routes (k-paths)...\n";
+
+    auto [start_id, s_err] = kdtree.find_nearest(26.8922, 75.8154); // Birla Mandir
+    auto [end_id, e_err] = kdtree.find_nearest(26.9855, 75.8513);   // Amer Fort
+    (void)s_err;
+    (void)e_err;
+
+    std::vector<RouteResult> alts = router.find_alternative_routes(
+        start_id, end_id, RoutingMode::FASTEST_TIME, true, true, 3
+    );
+
+    CHECK(alts.size() >= 2, "Birla Mandir -> Amer Fort should produce at least 2 distinct corridors");
+    CHECK(alts[0].found, "Primary route must be found");
+
+    for (size_t r = 1; r < alts.size(); ++r) {
+        CHECK(alts[r].found, "Alternative route must be valid");
+        CHECK(alts[r].total_time_s >= alts[0].total_time_s - 1e-4,
+              "Alternative route cannot be faster than optimal primary route");
+        CHECK(alts[r].total_time_s <= alts[0].total_time_s * 1.45 + 1e-4,
+              "Alternative route must stay within 1.45x detour cap");
+
+        std::unordered_set<uint32_t> primary_edges(
+            alts[0].path_edges.begin(), alts[0].path_edges.end()
+        );
+        double shared_m = 0.0;
+        for (uint32_t e_idx : alts[r].path_edges) {
+            if (primary_edges.count(e_idx) > 0) {
+                shared_m += graph.edges[e_idx].distance_m;
+            }
+        }
+        double overlap = shared_m / std::max(alts[r].total_distance_m, 1.0);
+        CHECK(overlap <= 0.78 + 1e-6, "Alternative route overlap with primary must be <= 78%");
+    }
+}
+
+void test_multistop_tsp_optimizer(const KDTree& kdtree, const Router& router) {
+    std::cout << "[6/6] Testing multi-stop 2-opt/Or-opt TSP waypoint optimizer...\n";
+
+    // Deliberately zig-zagged 5-stop Jaipur sequence (Start fixed at Jaipur Airport)
+    std::vector<Node> stops = {
+        {26.8289, 75.8056}, // 0: Jaipur Airport (South)
+        {26.9855, 75.8513}, // 1: Amer Fort (Far North)
+        {26.8922, 75.8154}, // 2: Birla Mandir (South-Central)
+        {26.9373, 75.8155}, // 3: Nahargarh Fort (North-West)
+        {26.9239, 75.8267}  // 4: Hawa Mahal (Central)
+    };
+
+    std::vector<uint32_t> wp_nodes(stops.size());
+    for (size_t i = 0; i < stops.size(); ++i) {
+        wp_nodes[i] = kdtree.find_nearest(stops[i].lat, stops[i].lon).first;
+    }
+
+    auto tour_time = [&](const std::vector<size_t>& ord) {
+        double total = 0.0;
+        for (size_t i = 0; i + 1 < ord.size(); ++i) {
+            RouteResult leg = router.find_shortest_path_astar(
+                wp_nodes[ord[i]], wp_nodes[ord[i + 1]], RoutingMode::FASTEST_TIME, true
+            );
+            total += leg.total_time_s;
+        }
+        return total;
+    };
+
+    std::vector<size_t> initial_order(stops.size());
+    std::iota(initial_order.begin(), initial_order.end(), 0);
+    const double unoptimized_s = tour_time(initial_order);
+
+    std::vector<size_t> opt_order = router.optimize_waypoint_order(
+        wp_nodes, RoutingMode::FASTEST_TIME, true
+    );
+    const double optimized_s = tour_time(opt_order);
+
+    CHECK(opt_order.size() == stops.size(), "Optimized order must preserve waypoint count");
+    CHECK(opt_order[0] == 0, "Origin stop (index 0) must remain fixed");
+
+    std::vector<size_t> sorted_check = opt_order;
+    std::sort(sorted_check.begin(), sorted_check.end());
+    CHECK(sorted_check == initial_order, "Optimized order must be a valid permutation of all stops");
+    CHECK(optimized_s < unoptimized_s, "TSP optimizer must reduce zig-zag tour travel time");
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "  5-Stop Tour Time: " << (unoptimized_s / 60.0) << " min -> "
+              << (optimized_s / 60.0) << " min (saved "
+              << ((unoptimized_s - optimized_s) / 60.0) << " min)\n";
+}
+
+int main(int argc, char* argv[]) {
+    const std::string graph_path = (argc > 1) ? argv[1] : "../data/graph.bin";
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+
+    Graph jaipur;
+    jaipur.load_from_binary(graph_path);
+
+    KDTree kdtree;
+    kdtree.build(jaipur.nodes);
+
+    Router router(jaipur);
+
+    test_mtrt_v2_integrity(jaipur);
+    test_kdtree_exactness(jaipur, kdtree);
+    test_bearing_and_turn_classification();
+    test_edge_based_optimality_and_continuity(jaipur, router);
+    test_alternative_routes(jaipur, kdtree, router);
+    test_multistop_tsp_optimizer(kdtree, router);
+
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    std::cout << "\n========================================\n"
+              << "Passed: " << g_checks_passed << " | Failed: " << g_checks_failed
+              << " (" << std::fixed << std::setprecision(1) << elapsed_ms << " ms)\n"
+              << "========================================\n";
+
+    return (g_checks_failed == 0) ? 0 : 1;
+}

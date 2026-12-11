@@ -5,111 +5,140 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
+#include <numeric>
 #include <utility>
 #include <vector>
 
 class KDTree {
 private:
     struct KDNode {
-        uint32_t node_id;
-        double lat;
-        double lon;
-        int left = -1;
-        int right = -1;
+        uint32_t point_idx = 0;
+        uint32_t left = NONE;
+        uint32_t right = NONE;
+        uint8_t axis = 0;
     };
 
-    struct PointItem {
-        uint32_t node_id;
-        double lat;
-        double lon;
-    };
+    static constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
+    static constexpr double EARTH_RADIUS_M = 6371000.0;
+    static constexpr double DEG_TO_RAD = std::numbers::pi / 180.0;
 
+    std::vector<Node> pts;
     std::vector<KDNode> tree;
-    double cos_center_lat = 1.0;
-    static constexpr double METERS_PER_DEG_LAT = 111320.0;
-    static constexpr double DEG_TO_RAD = 3.14159265358979323846 / 180.0;
+    uint32_t root = NONE;
 
-    double dist_sq_meters(double lat1, double lon1, double lat2, double lon2) const {
-        double dy = (lat1 - lat2) * METERS_PER_DEG_LAT;
-        double dx = (lon1 - lon2) * METERS_PER_DEG_LAT * cos_center_lat;
-        return dx * dx + dy * dy;
+    static double haversine_meters(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) {
+        const double lat1 = lat1_deg * DEG_TO_RAD;
+        const double lat2 = lat2_deg * DEG_TO_RAD;
+        const double dlat = (lat2_deg - lat1_deg) * DEG_TO_RAD;
+        const double dlon = (lon2_deg - lon1_deg) * DEG_TO_RAD;
+
+        const double s1 = std::sin(dlat * 0.5);
+        const double s2 = std::sin(dlon * 0.5);
+        const double h = s1 * s1 + std::cos(lat1) * std::cos(lat2) * s2 * s2;
+        return 2.0 * EARTH_RADIUS_M * std::asin(std::min(1.0, std::sqrt(h)));
     }
 
-    int build_recursive(std::vector<PointItem>& items, int l, int r, int depth) {
-        if (l >= r) return -1;
-
-        int mid = l + (r - l) / 2;
-        int axis = depth % 2; // 0 = split by latitude, 1 = split by longitude
-
-        std::nth_element(items.begin() + l, items.begin() + mid, items.begin() + r,
-            [axis](const PointItem& a, const PointItem& b) {
-                return (axis == 0) ? (a.lat < b.lat) : (a.lon < b.lon);
-            });
-
-        int curr_idx = static_cast<int>(tree.size());
-        tree.push_back({items[mid].node_id, items[mid].lat, items[mid].lon, -1, -1});
-
-        int left_idx = build_recursive(items, l, mid, depth + 1);
-        int right_idx = build_recursive(items, mid + 1, r, depth + 1);
-
-        tree[curr_idx].left = left_idx;
-        tree[curr_idx].right = right_idx;
-        return curr_idx;
+    static double axis_lower_bound_meters(
+        double qlat_deg,
+        double qlon_deg,
+        const Node& split_pt,
+        uint8_t axis
+    ) {
+        if (axis == 0) {
+            const double dlat_rad = std::abs(split_pt.lat - qlat_deg) * DEG_TO_RAD;
+            return EARTH_RADIUS_M * dlat_rad;
+        }
+        double dlon_deg = std::abs(split_pt.lon - qlon_deg);
+        if (dlon_deg > 180.0) {
+            dlon_deg = 360.0 - dlon_deg;
+        }
+        const double qlat_rad = qlat_deg * DEG_TO_RAD;
+        const double sin_half_dlon = std::sin(dlon_deg * DEG_TO_RAD * 0.5);
+        const double h = std::max(0.0, std::cos(qlat_rad)) * sin_half_dlon * sin_half_dlon;
+        return 2.0 * EARTH_RADIUS_M * std::asin(std::min(1.0, std::sqrt(h)));
     }
 
-    void search_recursive(int curr_idx, double q_lat, double q_lon, int depth,
-                          uint32_t& best_id, double& best_dist_sq) const {
-        if (curr_idx == -1) return;
-
-        const KDNode& node = tree[curr_idx];
-        double d_sq = dist_sq_meters(q_lat, q_lon, node.lat, node.lon);
-        if (d_sq < best_dist_sq) {
-            best_dist_sq = d_sq;
-            best_id = node.node_id;
+    uint32_t build_recursive(std::vector<uint32_t>& indices, size_t begin, size_t end, uint32_t depth) {
+        if (begin >= end) {
+            return NONE;
         }
 
-        int axis = depth % 2;
-        double axis_diff_m = (axis == 0)
-            ? (q_lat - node.lat) * METERS_PER_DEG_LAT
-            : (q_lon - node.lon) * METERS_PER_DEG_LAT * cos_center_lat;
+        const uint8_t axis = static_cast<uint8_t>(depth & 1u);
+        const size_t mid = begin + (end - begin) / 2;
 
-        int near_child = (axis_diff_m < 0.0) ? node.left : node.right;
-        int far_child  = (axis_diff_m < 0.0) ? node.right : node.left;
+        std::nth_element(
+            indices.begin() + static_cast<std::ptrdiff_t>(begin),
+            indices.begin() + static_cast<std::ptrdiff_t>(mid),
+            indices.begin() + static_cast<std::ptrdiff_t>(end),
+            [&](uint32_t a, uint32_t b) {
+                return (axis == 0) ? (pts[a].lat < pts[b].lat) : (pts[a].lon < pts[b].lon);
+            }
+        );
 
-        search_recursive(near_child, q_lat, q_lon, depth + 1, best_id, best_dist_sq);
+        const uint32_t node_idx = static_cast<uint32_t>(tree.size());
+        tree.push_back({indices[mid], NONE, NONE, axis});
 
-        // Only explore the opposite side if the splitting line is closer than our best match
-        if (axis_diff_m * axis_diff_m < best_dist_sq) {
-            search_recursive(far_child, q_lat, q_lon, depth + 1, best_id, best_dist_sq);
+        const uint32_t left_child = build_recursive(indices, begin, mid, depth + 1);
+        const uint32_t right_child = build_recursive(indices, mid + 1, end, depth + 1);
+        tree[node_idx].left = left_child;
+        tree[node_idx].right = right_child;
+        return node_idx;
+    }
+
+    void search_recursive(
+        uint32_t node_idx,
+        double qlat,
+        double qlon,
+        uint32_t& best_id,
+        double& best_dist
+    ) const {
+        if (node_idx == NONE) {
+            return;
+        }
+
+        const KDNode& kd = tree[node_idx];
+        const Node& p = pts[kd.point_idx];
+
+        const double d = haversine_meters(qlat, qlon, p.lat, p.lon);
+        if (d < best_dist) {
+            best_dist = d;
+            best_id = kd.point_idx;
+        }
+
+        const double diff = (kd.axis == 0) ? (qlat - p.lat) : (qlon - p.lon);
+        const uint32_t near_child = (diff < 0.0) ? kd.left : kd.right;
+        const uint32_t far_child = (diff < 0.0) ? kd.right : kd.left;
+
+        search_recursive(near_child, qlat, qlon, best_id, best_dist);
+
+        if (far_child != NONE && axis_lower_bound_meters(qlat, qlon, p, kd.axis) < best_dist) {
+            search_recursive(far_child, qlat, qlon, best_id, best_dist);
         }
     }
 
 public:
     void build(const std::vector<Node>& nodes) {
-        if (nodes.empty()) return;
-
-        double lat_sum = 0.0;
-        std::vector<PointItem> items;
-        items.reserve(nodes.size());
-
-        for (uint32_t i = 0; i < nodes.size(); ++i) {
-            items.push_back({i, nodes[i].lat, nodes[i].lon});
-            lat_sum += nodes[i].lat;
+        pts = nodes;
+        tree.clear();
+        tree.reserve(pts.size());
+        if (pts.empty()) {
+            root = NONE;
+            return;
         }
 
-        double avg_lat = lat_sum / static_cast<double>(nodes.size());
-        cos_center_lat = std::cos(avg_lat * DEG_TO_RAD);
-
-        tree.clear();
-        tree.reserve(nodes.size());
-        build_recursive(items, 0, static_cast<int>(items.size()), 0);
+        std::vector<uint32_t> indices(pts.size());
+        std::iota(indices.begin(), indices.end(), 0u);
+        root = build_recursive(indices, 0, indices.size(), 0);
     }
 
-    // Returns {nearest_node_id, distance_in_meters}
-    std::pair<uint32_t, double> find_nearest(double query_lat, double query_lon) const {
+    std::pair<uint32_t, double> find_nearest(double lat, double lon) const {
+        if (root == NONE) {
+            return {0, std::numeric_limits<double>::infinity()};
+        }
         uint32_t best_id = 0;
-        double best_dist_sq = std::numeric_limits<double>::max();
-        search_recursive(0, query_lat, query_lon, 0, best_id, best_dist_sq);
-        return {best_id, std::sqrt(best_dist_sq)};
+        double best_dist = std::numeric_limits<double>::infinity();
+        search_recursive(root, lat, lon, best_id, best_dist);
+        return {best_id, best_dist};
     }
 };
