@@ -27,8 +27,8 @@ class RouterDaemon:
             bufsize=1,
         )
 
-    def query(self, start_lat, start_lon, end_lat, end_lon, algo, mode):
-        line = f"{start_lat} {start_lon} {end_lat} {end_lon} {algo} {mode}\n"
+    def query(self, start_lat, start_lon, end_lat, end_lon, algo, mode, turns):
+        line = f"{start_lat} {start_lon} {end_lat} {end_lon} {algo} {mode} {turns}\n"
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
@@ -62,13 +62,14 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
             end_lon = float(params["end_lon"][0])
             algo = params.get("algo", ["astar"])[0]
             mode = params.get("mode", ["time"])[0]
+            turns = 1 if params.get("turns", ["1"])[0] == "1" else 0
 
             if algo not in ("astar", "dijkstra"):
                 algo = "astar"
             if mode not in ("time", "distance"):
                 mode = "time"
 
-            payload = daemon.query(start_lat, start_lon, end_lat, end_lon, algo, mode)
+            payload = daemon.query(start_lat, start_lon, end_lat, end_lon, algo, mode, turns)
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

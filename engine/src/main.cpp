@@ -30,11 +30,11 @@ void benchmark_landmark(
     auto [end_id, end_err] = kdtree.find_nearest(pair.dest_lat, pair.dest_lon);
 
     auto t0 = std::chrono::high_resolution_clock::now();
-    RouteResult dij = router.find_shortest_path(start_id, end_id, mode);
+    RouteResult dij = router.find_shortest_path(start_id, end_id, mode, true);
     auto t1 = std::chrono::high_resolution_clock::now();
 
     auto t2 = std::chrono::high_resolution_clock::now();
-    RouteResult astar = router.find_shortest_path_astar(start_id, end_id, mode);
+    RouteResult astar = router.find_shortest_path_astar(start_id, end_id, mode, true);
     auto t3 = std::chrono::high_resolution_clock::now();
 
     double dij_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -53,11 +53,12 @@ void benchmark_landmark(
 
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Distance / Time   : " << (astar.total_distance_m / 1000.0) << " km | "
-              << (astar.total_time_s / 60.0) << " min (Optimality: "
+              << (astar.total_time_s / 60.0) << " min (incl. "
+              << astar.total_turn_penalty_s << "s turn delay, Optimality: "
               << (exact_match ? "EXACT MATCH" : "MISMATCH") << ")\n"
-              << "  Dijkstra Explored : " << dij.nodes_explored << " nodes in " << dij_us << " us\n"
-              << "  A* Explored       : " << astar.nodes_explored << " nodes in " << astar_us << " us\n"
-              << "  Node Reduction    : " << node_reduction << "% fewer nodes ("
+              << "  Dijkstra Explored : " << dij.nodes_explored << " edges in " << dij_us << " us\n"
+              << "  A* Explored       : " << astar.nodes_explored << " edges in " << astar_us << " us\n"
+              << "  Node Reduction    : " << node_reduction << "% fewer states ("
               << (dij_us / astar_us) << "x faster)\n\n";
 }
 
@@ -68,7 +69,7 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         {"Jaipur Airport (JAI)", 26.8289, 75.8056, "Nahargarh Fort", 26.9373, 75.8155}
     };
 
-    std::cout << "--- JAIPUR LANDMARK BENCHMARK (FASTEST TIME) ---\n\n";
+    std::cout << "--- JAIPUR EDGE-BASED LANDMARK BENCHMARK (WITH TURN PENALTIES) ---\n\n";
     for (const auto& pair : routes) {
         benchmark_landmark(kdtree, router, pair, RoutingMode::FASTEST_TIME);
     }
@@ -90,7 +91,7 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         }
 
         auto t0 = std::chrono::high_resolution_clock::now();
-        RouteResult dij = router.find_shortest_path(u, v, RoutingMode::FASTEST_TIME);
+        RouteResult dij = router.find_shortest_path(u, v, RoutingMode::FASTEST_TIME, true);
         auto t1 = std::chrono::high_resolution_clock::now();
 
         if (!dij.found) {
@@ -98,7 +99,7 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         }
 
         auto t2 = std::chrono::high_resolution_clock::now();
-        RouteResult astar = router.find_shortest_path_astar(u, v, RoutingMode::FASTEST_TIME);
+        RouteResult astar = router.find_shortest_path_astar(u, v, RoutingMode::FASTEST_TIME, true);
         auto t3 = std::chrono::high_resolution_clock::now();
 
         total_dij_nodes += dij.nodes_explored;
@@ -112,9 +113,9 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
                                           static_cast<double>(total_dij_nodes));
 
     std::cout << "--- 100 RANDOM JAIPUR QUERIES SUMMARY ---\n"
-              << "  Avg Dijkstra Nodes : " << (total_dij_nodes / 100) << " (" << (total_dij_us / 100.0) << " us)\n"
-              << "  Avg A* Nodes       : " << (total_astar_nodes / 100) << " (" << (total_astar_us / 100.0) << " us)\n"
-              << "  Avg Node Reduction : " << avg_reduction << "% fewer intersections explored\n";
+              << "  Avg Dijkstra States : " << (total_dij_nodes / 100) << " (" << (total_dij_us / 100.0) << " us)\n"
+              << "  Avg A* States       : " << (total_astar_nodes / 100) << " (" << (total_astar_us / 100.0) << " us)\n"
+              << "  Avg State Reduction : " << avg_reduction << "% fewer edge transitions explored\n";
 }
 
 void print_geojson_route(
@@ -126,7 +127,8 @@ void print_geojson_route(
     double end_lat,
     double end_lon,
     const std::string& algo,
-    const std::string& mode_str
+    const std::string& mode_str,
+    bool use_turn_penalties
 ) {
     RoutingMode mode = (mode_str == "distance")
         ? RoutingMode::SHORTEST_DISTANCE
@@ -137,8 +139,8 @@ void print_geojson_route(
 
     auto t0 = std::chrono::high_resolution_clock::now();
     RouteResult res = (algo == "dijkstra")
-        ? router.find_shortest_path(start_id, end_id, mode)
-        : router.find_shortest_path_astar(start_id, end_id, mode);
+        ? router.find_shortest_path(start_id, end_id, mode, use_turn_penalties)
+        : router.find_shortest_path_astar(start_id, end_id, mode, use_turn_penalties);
     auto t1 = std::chrono::high_resolution_clock::now();
 
     double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -181,10 +183,12 @@ void print_geojson_route(
               << "\"found\":" << (res.found ? "true" : "false") << ","
               << "\"algorithm\":\"" << algo << "\","
               << "\"mode\":\"" << mode_str << "\","
+              << "\"turn_penalties\":" << (use_turn_penalties ? "true" : "false") << ","
               << "\"distance_m\":" << res.total_distance_m << ","
               << "\"time_s\":" << res.total_time_s << ","
+              << "\"turn_penalty_s\":" << res.total_turn_penalty_s << ","
               << "\"nodes_explored\":" << res.nodes_explored << ","
-              << "\"total_nodes\":" << graph.nodes.size() << ","
+              << "\"total_nodes\":" << graph.edges.size() << ","
               << "\"route_vertices\":" << polyline.size() << ","
               << "\"latency_us\":" << latency_us << ","
               << "\"start_snap_m\":" << start_snap_m << ","
@@ -247,29 +251,31 @@ int main(int argc, char* argv[]) {
         double end_lon = 0.0;
         std::string algo;
         std::string mode;
+        int turns_flag = 1;
 
-        while (std::cin >> start_lat >> start_lon >> end_lat >> end_lon >> algo >> mode) {
+        while (std::cin >> start_lat >> start_lon >> end_lat >> end_lon >> algo >> mode >> turns_flag) {
             print_geojson_route(
                 jaipur, kdtree, router,
                 start_lat, start_lon, end_lat, end_lon,
-                algo, mode
+                algo, mode, turns_flag != 0
             );
         }
         return 0;
     }
 
-    if (argc == 7) {
+    if (argc == 7 || argc == 8) {
         double start_lat = std::stod(argv[1]);
         double start_lon = std::stod(argv[2]);
         double end_lat = std::stod(argv[3]);
         double end_lon = std::stod(argv[4]);
         std::string algo = argv[5];
         std::string mode = argv[6];
+        bool use_turns = (argc == 8) ? (std::stoi(argv[7]) != 0) : true;
 
         print_geojson_route(
             jaipur, kdtree, router,
             start_lat, start_lon, end_lat, end_lon,
-            algo, mode
+            algo, mode, use_turns
         );
         return 0;
     }

@@ -45,7 +45,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      margin-top: 10px;
+      margin-top: 8px;
       font-size: 12px;
       color: #d1d5db;
       cursor: pointer;
@@ -63,6 +63,7 @@
     .stat-box { background: #1f2937; padding: 8px 10px; border-radius: 8px; }
     .stat-label { font-size: 11px; color: #9ca3af; }
     .stat-val { font-size: 14px; font-weight: 700; color: #60a5fa; margin-top: 2px; }
+    .stat-sub { font-size: 10px; color: #9ca3af; margin-top: 1px; }
     .directions-header {
       margin-top: 12px;
       padding-top: 10px;
@@ -74,7 +75,7 @@
     }
     .directions-list {
       overflow-y: auto;
-      max-height: 220px;
+      max-height: 210px;
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -107,7 +108,7 @@
 
   <div class="panel">
     <h1>MetroRoute Jaipur</h1>
-    <div class="subtitle">Persistent C++20 CSR + KD-Tree Engine</div>
+    <div class="subtitle">Edge-Expanded C++20 Routing Engine</div>
 
     <div class="row">
       <select id="preset">
@@ -131,6 +132,11 @@
     <button class="primary" id="routeBtn">Compute Route</button>
 
     <label class="toggle-row">
+      <input type="checkbox" id="turnPenalties" checked />
+      <span>Realistic Turn Penalties (Left-Hand Traffic)</span>
+    </label>
+
+    <label class="toggle-row">
       <input type="checkbox" id="showExplored" checked />
       <span>Show Explored Search Space</span>
     </label>
@@ -143,9 +149,10 @@
       <div class="stat-box">
         <div class="stat-label">Est. Drive Time</div>
         <div class="stat-val" id="statTime">—</div>
+        <div class="stat-sub" id="statTurnDelay"></div>
       </div>
       <div class="stat-box">
-        <div class="stat-label">Nodes Explored</div>
+        <div class="stat-label">Edge States Explored</div>
         <div class="stat-val" id="statNodes">—</div>
       </div>
       <div class="stat-box">
@@ -267,7 +274,8 @@
     async function fetchRoute(fitMap = false) {
       const algo = document.getElementById("algo").value;
       const mode = document.getElementById("mode").value;
-      const url = `/api/route?start_lat=${startLatLng.lat}&start_lon=${startLatLng.lng}&end_lat=${endLatLng.lat}&end_lon=${endLatLng.lng}&algo=${algo}&mode=${mode}`;
+      const turns = document.getElementById("turnPenalties").checked ? "1" : "0";
+      const url = `/api/route?start_lat=${startLatLng.lat}&start_lon=${startLatLng.lng}&end_lat=${endLatLng.lat}&end_lon=${endLatLng.lng}&algo=${algo}&mode=${mode}&turns=${turns}`;
 
       const res = await fetch(url);
       lastGeoJson = await res.json();
@@ -282,6 +290,9 @@
       const p = lastGeoJson.properties;
       document.getElementById("statDist").textContent = `${(p.distance_m / 1000).toFixed(2)} km`;
       document.getElementById("statTime").textContent = `${(p.time_s / 60).toFixed(1)} min`;
+      document.getElementById("statTurnDelay").textContent = p.turn_penalty_s > 0
+        ? `incl. ${Math.round(p.turn_penalty_s)}s turn delay`
+        : "no turn penalties";
       document.getElementById("statNodes").textContent = `${p.nodes_explored} / ${p.total_nodes}`;
       document.getElementById("statLatency").textContent = `${p.latency_us.toFixed(0)} us`;
 
@@ -315,6 +326,7 @@
 
     document.getElementById("algo").addEventListener("change", () => fetchRoute(false));
     document.getElementById("mode").addEventListener("change", () => fetchRoute(false));
+    document.getElementById("turnPenalties").addEventListener("change", () => fetchRoute(false));
     document.getElementById("routeBtn").addEventListener("click", () => fetchRoute(true));
     document.getElementById("showExplored").addEventListener("change", renderLayers);
 
