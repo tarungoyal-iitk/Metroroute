@@ -32,45 +32,43 @@ void benchmark_landmark(
     (void)start_err;
     (void)end_err;
 
-    auto t0 = std::chrono::high_resolution_clock::now();
-    RouteResult dij = router.find_shortest_path(start_id, end_id, mode, true);
-    auto t1 = std::chrono::high_resolution_clock::now();
+    auto run_timed = [&](auto fn) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        RouteResult r = fn();
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        return std::make_pair(std::move(r), us);
+    };
 
-    auto t2 = std::chrono::high_resolution_clock::now();
-    RouteResult bdij = router.find_shortest_path_bidir_dijkstra(start_id, end_id, mode, true);
-    auto t3 = std::chrono::high_resolution_clock::now();
-
-    auto t4 = std::chrono::high_resolution_clock::now();
-    RouteResult astar = router.find_shortest_path_astar(start_id, end_id, mode, true);
-    auto t5 = std::chrono::high_resolution_clock::now();
-
-    auto t6 = std::chrono::high_resolution_clock::now();
-    RouteResult bastar = router.find_shortest_path_bidir_astar(start_id, end_id, mode, true);
-    auto t7 = std::chrono::high_resolution_clock::now();
-
-    double dij_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-    double bdij_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
-    double astar_us = std::chrono::duration<double, std::micro>(t5 - t4).count();
-    double bastar_us = std::chrono::duration<double, std::micro>(t7 - t6).count();
+    auto [dij, dij_us] = run_timed([&] { return router.find_shortest_path(start_id, end_id, mode, true); });
+    auto [bdij, bdij_us] = run_timed([&] { return router.find_shortest_path_bidir_dijkstra(start_id, end_id, mode, true); });
+    auto [astar, astar_us] = run_timed([&] { return router.find_shortest_path_astar(start_id, end_id, mode, true); });
+    auto [bastar, bastar_us] = run_timed([&] { return router.find_shortest_path_bidir_astar(start_id, end_id, mode, true); });
+    auto [alt, alt_us] = run_timed([&] { return router.find_shortest_path_alt(start_id, end_id, mode, true); });
+    auto [balt, balt_us] = run_timed([&] { return router.find_shortest_path_bidir_alt(start_id, end_id, mode, true); });
 
     std::cout << "=== " << pair.origin_name << " -> " << pair.dest_name << " ===\n";
-    if (!dij.found || !bdij.found || !astar.found || !bastar.found) {
+    if (!dij.found || !balt.found) {
         std::cout << "  Route not found.\n\n";
         return;
     }
 
     bool exact_match = std::abs(dij.total_time_s - bdij.total_time_s) < 1e-3 &&
                        std::abs(dij.total_time_s - astar.total_time_s) < 1e-3 &&
-                       std::abs(dij.total_time_s - bastar.total_time_s) < 1e-3;
+                       std::abs(dij.total_time_s - bastar.total_time_s) < 1e-3 &&
+                       std::abs(dij.total_time_s - alt.total_time_s) < 1e-3 &&
+                       std::abs(dij.total_time_s - balt.total_time_s) < 1e-3;
 
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "  Distance / Time   : " << (bastar.total_distance_m / 1000.0) << " km | "
-              << (bastar.total_time_s / 60.0) << " min (Optimality across all 4: "
+    std::cout << "  Distance / Time   : " << (balt.total_distance_m / 1000.0) << " km | "
+              << (balt.total_time_s / 60.0) << " min (Optimality across all 6: "
               << (exact_match ? "EXACT MATCH" : "MISMATCH") << ")\n"
               << "  Dijkstra          : " << dij.nodes_explored << " states in " << dij_us << " us\n"
               << "  Bidir Dijkstra    : " << bdij.nodes_explored << " states in " << bdij_us << " us\n"
               << "  A* (Haversine)    : " << astar.nodes_explored << " states in " << astar_us << " us\n"
-              << "  Bidir A*          : " << bastar.nodes_explored << " states in " << bastar_us << " us\n\n";
+              << "  Bidir A*          : " << bastar.nodes_explored << " states in " << bastar_us << " us\n"
+              << "  ALT (16 Landmarks): " << alt.nodes_explored << " states in " << alt_us << " us\n"
+              << "  Bidir ALT         : " << balt.nodes_explored << " states in " << balt_us << " us\n\n";
 }
 
 void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& router) {
@@ -80,7 +78,10 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         {"Jaipur Airport (JAI)", 26.8289, 75.8056, "Nahargarh Fort", 26.9373, 75.8155}
     };
 
-    std::cout << "--- JAIPUR 4-ALGORITHM LANDMARK BENCHMARK (EDGE-BASED) ---\n\n";
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "--- JAIPUR 6-ALGORITHM LANDMARK BENCHMARK (ALT PRECOMPUTED IN "
+              << router.get_landmark_build_ms() << " ms) ---\n\n";
+
     for (const auto& pair : routes) {
         benchmark_landmark(kdtree, router, pair, RoutingMode::FASTEST_TIME);
     }
@@ -88,8 +89,8 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     std::mt19937 rng(42);
     std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(jaipur.nodes.size() - 1));
 
-    uint64_t sum_dij = 0, sum_bdij = 0, sum_astar = 0, sum_bastar = 0;
-    double us_dij = 0.0, us_bdij = 0.0, us_astar = 0.0, us_bastar = 0.0;
+    uint64_t sum_dij = 0, sum_bdij = 0, sum_astar = 0, sum_bastar = 0, sum_alt = 0, sum_balt = 0;
+    double us_dij = 0.0, us_bdij = 0.0, us_astar = 0.0, us_bastar = 0.0, us_alt = 0.0, us_balt = 0.0;
     int valid_queries = 0;
     int mismatches = 0;
 
@@ -119,9 +120,19 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         RouteResult bastar = router.find_shortest_path_bidir_astar(u, v, RoutingMode::FASTEST_TIME, true);
         auto t7 = std::chrono::high_resolution_clock::now();
 
+        auto t8 = std::chrono::high_resolution_clock::now();
+        RouteResult alt = router.find_shortest_path_alt(u, v, RoutingMode::FASTEST_TIME, true);
+        auto t9 = std::chrono::high_resolution_clock::now();
+
+        auto t10 = std::chrono::high_resolution_clock::now();
+        RouteResult balt = router.find_shortest_path_bidir_alt(u, v, RoutingMode::FASTEST_TIME, true);
+        auto t11 = std::chrono::high_resolution_clock::now();
+
         if (std::abs(dij.total_time_s - bdij.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - astar.total_time_s) > 1e-3 ||
-            std::abs(dij.total_time_s - bastar.total_time_s) > 1e-3) {
+            std::abs(dij.total_time_s - bastar.total_time_s) > 1e-3 ||
+            std::abs(dij.total_time_s - alt.total_time_s) > 1e-3 ||
+            std::abs(dij.total_time_s - balt.total_time_s) > 1e-3) {
             ++mismatches;
         }
 
@@ -129,19 +140,25 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         sum_bdij += bdij.nodes_explored;
         sum_astar += astar.nodes_explored;
         sum_bastar += bastar.nodes_explored;
+        sum_alt += alt.nodes_explored;
+        sum_balt += balt.nodes_explored;
 
         us_dij += std::chrono::duration<double, std::micro>(t1 - t0).count();
         us_bdij += std::chrono::duration<double, std::micro>(t3 - t2).count();
         us_astar += std::chrono::duration<double, std::micro>(t5 - t4).count();
         us_bastar += std::chrono::duration<double, std::micro>(t7 - t6).count();
+        us_alt += std::chrono::duration<double, std::micro>(t9 - t8).count();
+        us_balt += std::chrono::duration<double, std::micro>(t11 - t10).count();
         ++valid_queries;
     }
 
     std::cout << "--- 100 RANDOM JAIPUR QUERIES SUMMARY (MISMATCHES: " << mismatches << ") ---\n"
               << "  Dijkstra       : " << (sum_dij / 100) << " states (" << (us_dij / 100.0) << " us)\n"
               << "  Bidir Dijkstra : " << (sum_bdij / 100) << " states (" << (us_bdij / 100.0) << " us)\n"
-              << "  A*             : " << (sum_astar / 100) << " states (" << (us_astar / 100.0) << " us)\n"
-              << "  Bidir A*       : " << (sum_bastar / 100) << " states (" << (us_bastar / 100.0) << " us)\n";
+              << "  A* (Haversine) : " << (sum_astar / 100) << " states (" << (us_astar / 100.0) << " us)\n"
+              << "  Bidir A*       : " << (sum_bastar / 100) << " states (" << (us_bastar / 100.0) << " us)\n"
+              << "  ALT            : " << (sum_alt / 100) << " states (" << (us_alt / 100.0) << " us)\n"
+              << "  Bidir ALT      : " << (sum_balt / 100) << " states (" << (us_balt / 100.0) << " us)\n";
 }
 
 std::vector<Node> build_polyline(
@@ -394,6 +411,14 @@ void print_geojson_multistop(
                       << ",\"original_index\":" << order[s]
                       << "},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
                       << graph.nodes[nid].lon << "," << graph.nodes[nid].lat << "]}},";
+        }
+
+        const auto& landmarks = router.get_landmark_nodes();
+        for (size_t k = 0; k < landmarks.size(); ++k) {
+            const Node& lm = graph.nodes[landmarks[k]];
+            std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"landmark\",\"landmark_index\":"
+                      << (k + 1) << "},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
+                      << lm.lon << "," << lm.lat << "]}},";
         }
 
         std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";

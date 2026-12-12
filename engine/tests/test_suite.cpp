@@ -170,6 +170,17 @@ void test_edge_based_optimality_and_continuity(const Graph& graph, const Router&
         CHECK(astar.path.front() == u && astar.path.back() == v,
               "Path endpoints must match origin and destination");
 
+        RouteResult alt = router.find_shortest_path_alt(u, v, mode, true);
+        RouteResult balt = router.find_shortest_path_bidir_alt(u, v, mode, true);
+
+        CHECK(alt.found && balt.found, "ALT and Bidir ALT must find a route whenever Dijkstra finds one");
+        CHECK(std::abs(dij.total_time_s - alt.total_time_s) < 1e-4 &&
+           std::abs(dij.total_time_s - balt.total_time_s) < 1e-4,
+           "ALT and Bidir ALT total time must match Dijkstra");
+        CHECK(std::abs(dij.total_distance_m - alt.total_distance_m) < 1e-3 &&
+           std::abs(dij.total_distance_m - balt.total_distance_m) < 1e-3,
+           "ALT and Bidir ALT total distance must match Dijkstra");        
+
         bool chain_valid = true;
         for (size_t i = 0; i < astar.path_edges.size(); ++i) {
             uint32_t from = astar.path[i];
@@ -205,7 +216,7 @@ void test_alternative_routes(const Graph& graph, const KDTree& kdtree, const Rou
     (void)e_err;
 
     std::vector<RouteResult> alts = router.find_alternative_routes(
-        start_id, end_id, RoutingMode::FASTEST_TIME, true, true, 3
+        start_id, end_id, RoutingMode::FASTEST_TIME, true,"bidir_alt", 3
     );
 
     CHECK(alts.size() >= 2, "Birla Mandir -> Amer Fort should produce at least 2 distinct corridors");

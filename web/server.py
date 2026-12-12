@@ -79,8 +79,8 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
             turns = 1 if params.get("turns", ["1"])[0] == "1" else 0
             optimize = 1 if params.get("optimize", ["0"])[0] == "1" else 0
 
-            if algo not in ("astar", "bidir_astar", "dijkstra", "bidir_dijkstra"):
-             algo = "bidir_astar"
+            if algo not in ("astar", "bidir_astar", "alt", "bidir_alt", "dijkstra", "bidir_dijkstra"):
+             algo = "bidir_alt"
             if mode not in ("time", "distance"):
                 mode = "time"
 

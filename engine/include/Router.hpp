@@ -3,6 +3,7 @@
 #include "Directions.hpp"
 #include "Graph.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -20,6 +21,12 @@ enum class RoutingMode {
     SHORTEST_DISTANCE
 };
 
+enum class HeuristicType {
+    NONE,
+    HAVERSINE,
+    ALT
+};
+
 struct RouteResult {
     bool found = false;
     std::vector<uint32_t> path;
@@ -34,10 +41,20 @@ struct RouteResult {
 
 class Router {
 private:
+    struct LandmarkTable {
+        std::vector<uint32_t> landmark_ids;
+        std::vector<std::vector<float>> from_landmark;
+        std::vector<std::vector<float>> to_landmark;
+    };
+
+    static constexpr size_t NUM_LANDMARKS = 16;
+
     const Graph& graph;
     double max_speed_mps = 33.33;
-    double max_edge_time_s = 60.0;
-    double max_edge_dist_m = 1000.0;
+    double landmark_build_ms = 0.0;
+
+    LandmarkTable landmarks_time;
+    LandmarkTable landmarks_dist;
 
     static double haversine_meters(const Node& a, const Node& b) {
         constexpr double EARTH_RADIUS_M = 6371000.0;
@@ -57,12 +74,194 @@ private:
         return 2.0 * EARTH_RADIUS_M * std::asin(std::min(1.0, std::sqrt(h)));
     }
 
-    double heuristic(uint32_t u, uint32_t goal, RoutingMode mode) const {
+    double haversine_heuristic(uint32_t u, uint32_t goal, RoutingMode mode) const {
         const double dist_m = haversine_meters(graph.nodes[u], graph.nodes[goal]);
         if (mode == RoutingMode::FASTEST_TIME) {
             return dist_m / max_speed_mps;
         }
         return dist_m;
+    }
+
+    double alt_heuristic(uint32_t u, uint32_t goal, RoutingMode mode) const {
+        double best = haversine_heuristic(u, goal, mode);
+        const LandmarkTable& table = (mode == RoutingMode::FASTEST_TIME)
+            ? landmarks_time
+            : landmarks_dist;
+
+        const size_t k_count = table.landmark_ids.size();
+        for (size_t k = 0; k < k_count; ++k) {
+            const float d_u_L = table.to_landmark[k][u];
+            const float d_t_L = table.to_landmark[k][goal];
+            if (std::isfinite(d_u_L) && std::isfinite(d_t_L)) {
+                const double lb1 = static_cast<double>(d_u_L) - static_cast<double>(d_t_L);
+                if (lb1 > best) {
+                    best = lb1;
+                }
+            }
+
+            const float d_L_t = table.from_landmark[k][goal];
+            const float d_L_u = table.from_landmark[k][u];
+            if (std::isfinite(d_L_t) && std::isfinite(d_L_u)) {
+                const double lb2 = static_cast<double>(d_L_t) - static_cast<double>(d_L_u);
+                if (lb2 > best) {
+                    best = lb2;
+                }
+            }
+        }
+        return best;
+    }
+
+    double eval_heuristic(
+        uint32_t u,
+        uint32_t goal,
+        RoutingMode mode,
+        HeuristicType h_type
+    ) const {
+        if (h_type == HeuristicType::ALT) {
+            return alt_heuristic(u, goal, mode);
+        }
+        if (h_type == HeuristicType::HAVERSINE) {
+            return haversine_heuristic(u, goal, mode);
+        }
+        return 0.0;
+    }
+
+    std::vector<float> run_node_dijkstra(
+        uint32_t source,
+        bool reverse_graph,
+        RoutingMode mode
+    ) const {
+        const size_t n = graph.nodes.size();
+        constexpr float INF_F = std::numeric_limits<float>::infinity();
+        std::vector<float> dist(n, INF_F);
+        if (source >= n) {
+            return dist;
+        }
+
+        using State = std::pair<float, uint32_t>;
+        std::priority_queue<State, std::vector<State>, std::greater<State>> pq;
+
+        dist[source] = 0.0f;
+        pq.push({0.0f, source});
+
+        while (!pq.empty()) {
+            auto [d, u] = pq.top();
+            pq.pop();
+            if (d > dist[u]) {
+                continue;
+            }
+
+            if (!reverse_graph) {
+                for (uint32_t e = graph.offsets[u]; e < graph.offsets[u + 1]; ++e) {
+                    const Edge& edge = graph.edges[e];
+                    const float w = (mode == RoutingMode::FASTEST_TIME)
+                        ? edge.travel_time_s
+                        : edge.distance_m;
+                    const float nd = d + w;
+                    if (nd < dist[edge.target]) {
+                        dist[edge.target] = nd;
+                        pq.push({nd, edge.target});
+                    }
+                }
+            } else {
+                for (uint32_t idx = graph.rev_offsets[u]; idx < graph.rev_offsets[u + 1]; ++idx) {
+                    const uint32_t e = graph.rev_edges[idx];
+                    const Edge& edge = graph.edges[e];
+                    const uint32_t prev_u = graph.edge_sources[e];
+                    const float w = (mode == RoutingMode::FASTEST_TIME)
+                        ? edge.travel_time_s
+                        : edge.distance_m;
+                    const float nd = d + w;
+                    if (nd < dist[prev_u]) {
+                        dist[prev_u] = nd;
+                        pq.push({nd, prev_u});
+                    }
+                }
+            }
+        }
+        return dist;
+    }
+
+    uint32_t find_central_seed_node() const {
+        const size_t n = graph.nodes.size();
+        if (n == 0) {
+            return 0;
+        }
+        double sum_lat = 0.0;
+        double sum_lon = 0.0;
+        for (const Node& node : graph.nodes) {
+            sum_lat += node.lat;
+            sum_lon += node.lon;
+        }
+        const Node center{sum_lat / static_cast<double>(n), sum_lon / static_cast<double>(n)};
+        uint32_t best_id = 0;
+        double best_d = std::numeric_limits<double>::infinity();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+            if (graph.offsets[i] == graph.offsets[i + 1]) {
+                continue;
+            }
+            const double d = haversine_meters(center, graph.nodes[i]);
+            if (d < best_d) {
+                best_d = d;
+                best_id = i;
+            }
+        }
+        return best_id;
+    }
+
+    void precompute_landmarks_for_mode(RoutingMode mode, LandmarkTable& table) const {
+        const size_t n = graph.nodes.size();
+        if (n == 0) {
+            return;
+        }
+
+        constexpr float INF_F = std::numeric_limits<float>::infinity();
+        const uint32_t seed = find_central_seed_node();
+        std::vector<float> seed_dist = run_node_dijkstra(seed, false, mode);
+
+        uint32_t curr_landmark = seed;
+        float max_seed_d = -1.0f;
+        for (uint32_t v = 0; v < static_cast<uint32_t>(n); ++v) {
+            if (std::isfinite(seed_dist[v]) && seed_dist[v] > max_seed_d) {
+                max_seed_d = seed_dist[v];
+                curr_landmark = v;
+            }
+        }
+
+        std::vector<float> min_pair_dist(n, INF_F);
+        std::vector<uint8_t> chosen(n, 0);
+
+        for (size_t k = 0; k < NUM_LANDMARKS; ++k) {
+            chosen[curr_landmark] = 1;
+            table.landmark_ids.push_back(curr_landmark);
+
+            std::vector<float> d_from = run_node_dijkstra(curr_landmark, false, mode);
+            std::vector<float> d_to = run_node_dijkstra(curr_landmark, true, mode);
+
+            uint32_t next_landmark = curr_landmark;
+            float best_min_dist = -1.0f;
+
+            for (uint32_t v = 0; v < static_cast<uint32_t>(n); ++v) {
+                if (std::isfinite(d_from[v]) && std::isfinite(d_to[v])) {
+                    const float round_trip = d_from[v] + d_to[v];
+                    if (round_trip < min_pair_dist[v]) {
+                        min_pair_dist[v] = round_trip;
+                    }
+                }
+                if (!chosen[v] && std::isfinite(min_pair_dist[v]) && min_pair_dist[v] > best_min_dist) {
+                    best_min_dist = min_pair_dist[v];
+                    next_landmark = v;
+                }
+            }
+
+            table.from_landmark.push_back(std::move(d_from));
+            table.to_landmark.push_back(std::move(d_to));
+
+            if (best_min_dist <= 0.0f || chosen[next_landmark]) {
+                break;
+            }
+            curr_landmark = next_landmark;
+        }
     }
 
     double turn_penalty_seconds(
@@ -151,7 +350,7 @@ private:
         uint32_t end_node,
         RoutingMode mode,
         bool use_turn_penalties,
-        bool use_astar,
+        HeuristicType h_type,
         const std::vector<float>& edge_multiplier
     ) const {
         const size_t n = graph.nodes.size();
@@ -185,7 +384,7 @@ private:
                 w *= static_cast<double>(edge_multiplier[e]);
             }
             g_score[e] = w;
-            const double priority = use_astar ? (w + heuristic(edge.target, end_node, mode)) : w;
+            const double priority = w + eval_heuristic(edge.target, end_node, mode, h_type);
             pq.push({priority, e});
         }
 
@@ -237,9 +436,8 @@ private:
                 if (tentative_g < g_score[next_e]) {
                     g_score[next_e] = tentative_g;
                     parent_edge[next_e] = curr_e;
-                    const double next_priority = use_astar
-                        ? (tentative_g + heuristic(out_edge.target, end_node, mode))
-                        : tentative_g;
+                    const double next_priority =
+                        tentative_g + eval_heuristic(out_edge.target, end_node, mode, h_type);
                     pq.push({next_priority, next_e});
                 }
             }
@@ -273,7 +471,7 @@ private:
         uint32_t end_node,
         RoutingMode mode,
         bool use_turn_penalties,
-        bool use_astar,
+        HeuristicType h_type,
         const std::vector<float>& edge_multiplier
     ) const {
         const size_t n = graph.nodes.size();
@@ -303,6 +501,7 @@ private:
         std::priority_queue<State, std::vector<State>, std::greater<State>> pq_b;
 
         const bool has_multipliers = !edge_multiplier.empty();
+        const bool use_potential = (h_type != HeuristicType::NONE);
 
         auto base_edge_cost = [&](uint32_t e) -> double {
             const Edge& edge = graph.edges[e];
@@ -316,27 +515,16 @@ private:
         };
 
         auto pot_f = [&](uint32_t v) -> double {
-            if (!use_astar) {
+            if (!use_potential) {
                 return 0.0;
             }
-            return 0.5 * (heuristic(v, end_node, mode) - heuristic(start_node, v, mode));
+            return 0.5 * (eval_heuristic(v, end_node, mode, h_type) -
+                          eval_heuristic(start_node, v, mode, h_type));
         };
 
         auto pot_b = [&](uint32_t u) -> double {
             return -pot_f(u);
         };
-
-        double max_w = (mode == RoutingMode::FASTEST_TIME) ? max_edge_time_s : max_edge_dist_m;
-        if (has_multipliers) {
-            float max_mult = 1.0f;
-            for (float mult : edge_multiplier) {
-                if (mult > max_mult) {
-                    max_mult = mult;
-                }
-            }
-            max_w *= static_cast<double>(max_mult);
-        }
-        const double stop_slack = use_astar ? (2.0 * max_w) : max_w;
 
         double best_mu = INF;
         uint32_t meet_edge = NONE;
@@ -369,7 +557,7 @@ private:
         uint32_t explored = 0;
 
         while (!pq_f.empty() && !pq_b.empty()) {
-            if (best_mu < INF && (pq_f.top().first + pq_b.top().first >= best_mu + stop_slack)) {
+            if (best_mu < INF && (pq_f.top().first + pq_b.top().first >= best_mu)) {
                 break;
             }
 
@@ -474,16 +662,34 @@ private:
         const std::string& algo,
         const std::vector<float>& edge_multiplier
     ) const {
+        if (algo == "bidir_alt") {
+            return run_bidir_edge_search(
+                start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, edge_multiplier
+            );
+        }
+        if (algo == "alt") {
+            return run_edge_search(
+                start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, edge_multiplier
+            );
+        }
         if (algo == "bidir_astar") {
-            return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, true, edge_multiplier);
+            return run_bidir_edge_search(
+                start_node, end_node, mode, use_turn_penalties, HeuristicType::HAVERSINE, edge_multiplier
+            );
         }
         if (algo == "bidir_dijkstra") {
-            return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, false, edge_multiplier);
+            return run_bidir_edge_search(
+                start_node, end_node, mode, use_turn_penalties, HeuristicType::NONE, edge_multiplier
+            );
         }
         if (algo == "dijkstra") {
-            return run_edge_search(start_node, end_node, mode, use_turn_penalties, false, edge_multiplier);
+            return run_edge_search(
+                start_node, end_node, mode, use_turn_penalties, HeuristicType::NONE, edge_multiplier
+            );
         }
-        return run_edge_search(start_node, end_node, mode, use_turn_penalties, true, edge_multiplier);
+        return run_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::HAVERSINE, edge_multiplier
+        );
     }
 
     double distance_overlap_ratio(
@@ -505,16 +711,8 @@ private:
 public:
     explicit Router(const Graph& g) : graph(g) {
         double detected_max_speed = 0.0;
-        double detected_max_time = 0.0;
-        double detected_max_dist = 0.0;
 
         for (const Edge& edge : graph.edges) {
-            if (edge.travel_time_s > detected_max_time) {
-                detected_max_time = edge.travel_time_s;
-            }
-            if (edge.distance_m > detected_max_dist) {
-                detected_max_dist = edge.distance_m;
-            }
             if (edge.travel_time_s > 0.0f && edge.distance_m > 0.0f) {
                 double speed = static_cast<double>(edge.distance_m) /
                                static_cast<double>(edge.travel_time_s);
@@ -525,8 +723,20 @@ public:
         }
 
         if (detected_max_speed > 0.0) max_speed_mps = detected_max_speed;
-        if (detected_max_time > 0.0) max_edge_time_s = detected_max_time;
-        if (detected_max_dist > 0.0) max_edge_dist_m = detected_max_dist;
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        precompute_landmarks_for_mode(RoutingMode::FASTEST_TIME, landmarks_time);
+        precompute_landmarks_for_mode(RoutingMode::SHORTEST_DISTANCE, landmarks_dist);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        landmark_build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    double get_landmark_build_ms() const {
+        return landmark_build_ms;
+    }
+
+    const std::vector<uint32_t>& get_landmark_nodes() const {
+        return landmarks_time.landmark_ids;
     }
 
     RouteResult find_shortest_path(
@@ -536,7 +746,9 @@ public:
         bool use_turn_penalties = true
     ) const {
         static const std::vector<float> empty_mult;
-        return run_edge_search(start_node, end_node, mode, use_turn_penalties, false, empty_mult);
+        return run_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::NONE, empty_mult
+        );
     }
 
     RouteResult find_shortest_path_astar(
@@ -546,7 +758,21 @@ public:
         bool use_turn_penalties = true
     ) const {
         static const std::vector<float> empty_mult;
-        return run_edge_search(start_node, end_node, mode, use_turn_penalties, true, empty_mult);
+        return run_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::HAVERSINE, empty_mult
+        );
+    }
+
+    RouteResult find_shortest_path_alt(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode = RoutingMode::FASTEST_TIME,
+        bool use_turn_penalties = true
+    ) const {
+        static const std::vector<float> empty_mult;
+        return run_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, empty_mult
+        );
     }
 
     RouteResult find_shortest_path_bidir_dijkstra(
@@ -556,7 +782,9 @@ public:
         bool use_turn_penalties = true
     ) const {
         static const std::vector<float> empty_mult;
-        return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, false, empty_mult);
+        return run_bidir_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::NONE, empty_mult
+        );
     }
 
     RouteResult find_shortest_path_bidir_astar(
@@ -566,7 +794,21 @@ public:
         bool use_turn_penalties = true
     ) const {
         static const std::vector<float> empty_mult;
-        return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, true, empty_mult);
+        return run_bidir_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::HAVERSINE, empty_mult
+        );
+    }
+
+    RouteResult find_shortest_path_bidir_alt(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode = RoutingMode::FASTEST_TIME,
+        bool use_turn_penalties = true
+    ) const {
+        static const std::vector<float> empty_mult;
+        return run_bidir_edge_search(
+            start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, empty_mult
+        );
     }
 
     RouteResult find_route_by_algo(
@@ -585,7 +827,7 @@ public:
         uint32_t end_node,
         RoutingMode mode = RoutingMode::FASTEST_TIME,
         bool use_turn_penalties = true,
-        const std::string& algo = "bidir_astar",
+        const std::string& algo = "bidir_alt",
         size_t max_routes = 3
     ) const {
         std::vector<RouteResult> results;
@@ -679,7 +921,7 @@ public:
                 if (i == j) {
                     continue;
                 }
-                RouteResult leg = find_shortest_path_bidir_astar(
+                RouteResult leg = find_shortest_path_bidir_alt(
                     waypoint_nodes[i], waypoint_nodes[j], mode, use_turn_penalties
                 );
                 if (leg.found) {
