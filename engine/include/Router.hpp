@@ -10,6 +10,7 @@
 #include <numbers>
 #include <numeric>
 #include <queue>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -28,12 +29,15 @@ struct RouteResult {
     double total_turn_penalty_s = 0.0;
     uint32_t nodes_explored = 0;
     std::vector<uint32_t> explored_nodes;
+    std::vector<uint32_t> explored_nodes_backward;
 };
 
 class Router {
 private:
     const Graph& graph;
     double max_speed_mps = 33.33;
+    double max_edge_time_s = 60.0;
+    double max_edge_dist_m = 1000.0;
 
     static double haversine_meters(const Node& a, const Node& b) {
         constexpr double EARTH_RADIUS_M = 6371000.0;
@@ -95,25 +99,15 @@ private:
         }
     }
 
-    RouteResult reconstruct_edge_path(
+    RouteResult build_result_from_edges(
         uint32_t start_node,
-        uint32_t last_edge_idx,
-        const std::vector<uint32_t>& parent_edge,
+        std::vector<uint32_t>&& path_edges,
         RoutingMode mode,
         bool use_turn_penalties,
         uint32_t explored,
-        std::vector<uint32_t>&& explored_nodes
+        std::vector<uint32_t>&& explored_fwd,
+        std::vector<uint32_t>&& explored_bwd
     ) const {
-        constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
-
-        std::vector<uint32_t> path_edges;
-        uint32_t curr_e = last_edge_idx;
-        while (curr_e != NONE) {
-            path_edges.push_back(curr_e);
-            curr_e = parent_edge[curr_e];
-        }
-        std::reverse(path_edges.begin(), path_edges.end());
-
         std::vector<uint32_t> path;
         path.reserve(path_edges.size() + 1);
         path.push_back(start_node);
@@ -132,7 +126,7 @@ private:
 
             if (i > 0 && use_turn_penalties && mode == RoutingMode::FASTEST_TIME) {
                 const uint32_t prev_e = path_edges[i - 1];
-                const uint32_t prev_u = (i >= 2) ? graph.edges[path_edges[i - 2]].target : start_node;
+                const uint32_t prev_u = graph.edge_sources[prev_e];
                 const double pen = turn_penalty_seconds(prev_u, prev_e, e_idx);
                 total_penalty_s += pen;
                 total_time_s += pen;
@@ -147,7 +141,8 @@ private:
             total_time_s,
             total_penalty_s,
             explored,
-            std::move(explored_nodes)
+            std::move(explored_fwd),
+            std::move(explored_bwd)
         };
     }
 
@@ -165,7 +160,7 @@ private:
             return {};
         }
         if (start_node == end_node) {
-            return {true, {start_node}, {}, 0.0, 0.0, 0.0, 1, {start_node}};
+            return {true, {start_node}, {}, 0.0, 0.0, 0.0, 1, {start_node}, {}};
         }
 
         constexpr double INF = std::numeric_limits<double>::infinity();
@@ -218,9 +213,7 @@ private:
             }
 
             const double g_curr = g_score[curr_e];
-            const uint32_t prev_u = (parent_edge[curr_e] != NONE)
-                ? graph.edges[parent_edge[curr_e]].target
-                : start_node;
+            const uint32_t prev_u = graph.edge_sources[curr_e];
 
             for (uint32_t next_e = graph.offsets[u]; next_e < graph.offsets[u + 1]; ++next_e) {
                 if (closed[next_e]) {
@@ -253,12 +246,244 @@ private:
         }
 
         if (goal_edge == NONE) {
-            return {false, {}, {}, 0.0, 0.0, 0.0, explored, std::move(explored_nodes)};
+            return {false, {}, {}, 0.0, 0.0, 0.0, explored, std::move(explored_nodes), {}};
         }
 
-        return reconstruct_edge_path(
-            start_node, goal_edge, parent_edge, mode, use_turn_penalties, explored, std::move(explored_nodes)
+        std::vector<uint32_t> path_edges;
+        uint32_t curr_e = goal_edge;
+        while (curr_e != NONE) {
+            path_edges.push_back(curr_e);
+            curr_e = parent_edge[curr_e];
+        }
+        std::reverse(path_edges.begin(), path_edges.end());
+
+        return build_result_from_edges(
+            start_node,
+            std::move(path_edges),
+            mode,
+            use_turn_penalties,
+            explored,
+            std::move(explored_nodes),
+            {}
         );
+    }
+
+    RouteResult run_bidir_edge_search(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode,
+        bool use_turn_penalties,
+        bool use_astar,
+        const std::vector<float>& edge_multiplier
+    ) const {
+        const size_t n = graph.nodes.size();
+        const size_t m = graph.edges.size();
+        if (start_node >= n || end_node >= n || m == 0) {
+            return {};
+        }
+        if (start_node == end_node) {
+            return {true, {start_node}, {}, 0.0, 0.0, 0.0, 1, {start_node}, {}};
+        }
+
+        constexpr double INF = std::numeric_limits<double>::infinity();
+        constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
+
+        std::vector<double> g_f(m, INF);
+        std::vector<double> g_b(m, INF);
+        std::vector<uint32_t> parent_f(m, NONE);
+        std::vector<uint32_t> parent_b(m, NONE);
+        std::vector<uint8_t> closed_f(m, 0);
+        std::vector<uint8_t> closed_b(m, 0);
+
+        std::vector<uint32_t> explored_fwd;
+        std::vector<uint32_t> explored_bwd;
+
+        using State = std::pair<double, uint32_t>;
+        std::priority_queue<State, std::vector<State>, std::greater<State>> pq_f;
+        std::priority_queue<State, std::vector<State>, std::greater<State>> pq_b;
+
+        const bool has_multipliers = !edge_multiplier.empty();
+
+        auto base_edge_cost = [&](uint32_t e) -> double {
+            const Edge& edge = graph.edges[e];
+            double w = (mode == RoutingMode::FASTEST_TIME)
+                ? static_cast<double>(edge.travel_time_s)
+                : static_cast<double>(edge.distance_m);
+            if (has_multipliers) {
+                w *= static_cast<double>(edge_multiplier[e]);
+            }
+            return w;
+        };
+
+        auto pot_f = [&](uint32_t v) -> double {
+            if (!use_astar) {
+                return 0.0;
+            }
+            return 0.5 * (heuristic(v, end_node, mode) - heuristic(start_node, v, mode));
+        };
+
+        auto pot_b = [&](uint32_t u) -> double {
+            return -pot_f(u);
+        };
+
+        double max_w = (mode == RoutingMode::FASTEST_TIME) ? max_edge_time_s : max_edge_dist_m;
+        if (has_multipliers) {
+            float max_mult = 1.0f;
+            for (float mult : edge_multiplier) {
+                if (mult > max_mult) {
+                    max_mult = mult;
+                }
+            }
+            max_w *= static_cast<double>(max_mult);
+        }
+        const double stop_slack = use_astar ? (2.0 * max_w) : max_w;
+
+        double best_mu = INF;
+        uint32_t meet_edge = NONE;
+
+        auto try_update_meeting = [&](uint32_t e) {
+            if (g_f[e] < INF && g_b[e] < INF) {
+                const double total = g_f[e] + g_b[e] - base_edge_cost(e);
+                if (total < best_mu) {
+                    best_mu = total;
+                    meet_edge = e;
+                }
+            }
+        };
+
+        for (uint32_t e = graph.offsets[start_node]; e < graph.offsets[start_node + 1]; ++e) {
+            const double w = base_edge_cost(e);
+            g_f[e] = w;
+            pq_f.push({w + pot_f(graph.edges[e].target), e});
+            try_update_meeting(e);
+        }
+
+        for (uint32_t idx = graph.rev_offsets[end_node]; idx < graph.rev_offsets[end_node + 1]; ++idx) {
+            const uint32_t e = graph.rev_edges[idx];
+            const double w = base_edge_cost(e);
+            g_b[e] = w;
+            pq_b.push({w + pot_b(graph.edge_sources[e]), e});
+            try_update_meeting(e);
+        }
+
+        uint32_t explored = 0;
+
+        while (!pq_f.empty() && !pq_b.empty()) {
+            if (best_mu < INF && (pq_f.top().first + pq_b.top().first >= best_mu + stop_slack)) {
+                break;
+            }
+
+            if (pq_f.size() <= pq_b.size()) {
+                auto [prio, curr_e] = pq_f.top();
+                pq_f.pop();
+                if (closed_f[curr_e]) {
+                    continue;
+                }
+                closed_f[curr_e] = 1;
+                ++explored;
+
+                const uint32_t u = graph.edges[curr_e].target;
+                const uint32_t prev_u = graph.edge_sources[curr_e];
+                explored_fwd.push_back(u);
+
+                const double g_curr = g_f[curr_e];
+                for (uint32_t next_e = graph.offsets[u]; next_e < graph.offsets[u + 1]; ++next_e) {
+                    if (closed_f[next_e]) {
+                        continue;
+                    }
+                    double w = base_edge_cost(next_e);
+                    if (use_turn_penalties && mode == RoutingMode::FASTEST_TIME) {
+                        w += turn_penalty_seconds(prev_u, curr_e, next_e);
+                    }
+                    const double tentative_g = g_curr + w;
+                    if (tentative_g < g_f[next_e]) {
+                        g_f[next_e] = tentative_g;
+                        parent_f[next_e] = curr_e;
+                        pq_f.push({tentative_g + pot_f(graph.edges[next_e].target), next_e});
+                        try_update_meeting(next_e);
+                    }
+                }
+            } else {
+                auto [prio, curr_e] = pq_b.top();
+                pq_b.pop();
+                if (closed_b[curr_e]) {
+                    continue;
+                }
+                closed_b[curr_e] = 1;
+                ++explored;
+
+                const uint32_t u = graph.edge_sources[curr_e];
+                explored_bwd.push_back(u);
+
+                const double g_curr = g_b[curr_e];
+                for (uint32_t idx = graph.rev_offsets[u]; idx < graph.rev_offsets[u + 1]; ++idx) {
+                    const uint32_t prev_e = graph.rev_edges[idx];
+                    if (closed_b[prev_e]) {
+                        continue;
+                    }
+                    const uint32_t prev_u = graph.edge_sources[prev_e];
+                    double w = base_edge_cost(prev_e);
+                    if (use_turn_penalties && mode == RoutingMode::FASTEST_TIME) {
+                        w += turn_penalty_seconds(prev_u, prev_e, curr_e);
+                    }
+                    const double tentative_g = g_curr + w;
+                    if (tentative_g < g_b[prev_e]) {
+                        g_b[prev_e] = tentative_g;
+                        parent_b[prev_e] = curr_e;
+                        pq_b.push({tentative_g + pot_b(prev_u), prev_e});
+                        try_update_meeting(prev_e);
+                    }
+                }
+            }
+        }
+
+        if (meet_edge == NONE) {
+            return {false, {}, {}, 0.0, 0.0, 0.0, explored, std::move(explored_fwd), std::move(explored_bwd)};
+        }
+
+        std::vector<uint32_t> path_edges;
+        uint32_t curr = meet_edge;
+        while (curr != NONE) {
+            path_edges.push_back(curr);
+            curr = parent_f[curr];
+        }
+        std::reverse(path_edges.begin(), path_edges.end());
+
+        curr = parent_b[meet_edge];
+        while (curr != NONE) {
+            path_edges.push_back(curr);
+            curr = parent_b[curr];
+        }
+
+        return build_result_from_edges(
+            start_node,
+            std::move(path_edges),
+            mode,
+            use_turn_penalties,
+            explored,
+            std::move(explored_fwd),
+            std::move(explored_bwd)
+        );
+    }
+
+    RouteResult dispatch_single_search(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode,
+        bool use_turn_penalties,
+        const std::string& algo,
+        const std::vector<float>& edge_multiplier
+    ) const {
+        if (algo == "bidir_astar") {
+            return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, true, edge_multiplier);
+        }
+        if (algo == "bidir_dijkstra") {
+            return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, false, edge_multiplier);
+        }
+        if (algo == "dijkstra") {
+            return run_edge_search(start_node, end_node, mode, use_turn_penalties, false, edge_multiplier);
+        }
+        return run_edge_search(start_node, end_node, mode, use_turn_penalties, true, edge_multiplier);
     }
 
     double distance_overlap_ratio(
@@ -279,19 +504,29 @@ private:
 
 public:
     explicit Router(const Graph& g) : graph(g) {
-        double detected_max = 0.0;
+        double detected_max_speed = 0.0;
+        double detected_max_time = 0.0;
+        double detected_max_dist = 0.0;
+
         for (const Edge& edge : graph.edges) {
+            if (edge.travel_time_s > detected_max_time) {
+                detected_max_time = edge.travel_time_s;
+            }
+            if (edge.distance_m > detected_max_dist) {
+                detected_max_dist = edge.distance_m;
+            }
             if (edge.travel_time_s > 0.0f && edge.distance_m > 0.0f) {
                 double speed = static_cast<double>(edge.distance_m) /
                                static_cast<double>(edge.travel_time_s);
-                if (speed > detected_max) {
-                    detected_max = speed;
+                if (speed > detected_max_speed) {
+                    detected_max_speed = speed;
                 }
             }
         }
-        if (detected_max > 0.0) {
-            max_speed_mps = detected_max;
-        }
+
+        if (detected_max_speed > 0.0) max_speed_mps = detected_max_speed;
+        if (detected_max_time > 0.0) max_edge_time_s = detected_max_time;
+        if (detected_max_dist > 0.0) max_edge_dist_m = detected_max_dist;
     }
 
     RouteResult find_shortest_path(
@@ -314,19 +549,50 @@ public:
         return run_edge_search(start_node, end_node, mode, use_turn_penalties, true, empty_mult);
     }
 
+    RouteResult find_shortest_path_bidir_dijkstra(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode = RoutingMode::FASTEST_TIME,
+        bool use_turn_penalties = true
+    ) const {
+        static const std::vector<float> empty_mult;
+        return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, false, empty_mult);
+    }
+
+    RouteResult find_shortest_path_bidir_astar(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode = RoutingMode::FASTEST_TIME,
+        bool use_turn_penalties = true
+    ) const {
+        static const std::vector<float> empty_mult;
+        return run_bidir_edge_search(start_node, end_node, mode, use_turn_penalties, true, empty_mult);
+    }
+
+    RouteResult find_route_by_algo(
+        uint32_t start_node,
+        uint32_t end_node,
+        RoutingMode mode,
+        bool use_turn_penalties,
+        const std::string& algo
+    ) const {
+        static const std::vector<float> empty_mult;
+        return dispatch_single_search(start_node, end_node, mode, use_turn_penalties, algo, empty_mult);
+    }
+
     std::vector<RouteResult> find_alternative_routes(
         uint32_t start_node,
         uint32_t end_node,
         RoutingMode mode = RoutingMode::FASTEST_TIME,
         bool use_turn_penalties = true,
-        bool use_astar = true,
+        const std::string& algo = "bidir_astar",
         size_t max_routes = 3
     ) const {
         std::vector<RouteResult> results;
         static const std::vector<float> empty_mult;
 
-        RouteResult primary = run_edge_search(
-            start_node, end_node, mode, use_turn_penalties, use_astar, empty_mult
+        RouteResult primary = dispatch_single_search(
+            start_node, end_node, mode, use_turn_penalties, algo, empty_mult
         );
         if (!primary.found) {
             return results;
@@ -358,8 +624,8 @@ public:
                 edge_multiplier[e_idx] = std::max(edge_multiplier[e_idx], factor);
             }
 
-            RouteResult candidate = run_edge_search(
-                start_node, end_node, mode, use_turn_penalties, use_astar, edge_multiplier
+            RouteResult candidate = dispatch_single_search(
+                start_node, end_node, mode, use_turn_penalties, algo, edge_multiplier
             );
             if (!candidate.found) {
                 continue;
@@ -413,7 +679,7 @@ public:
                 if (i == j) {
                     continue;
                 }
-                RouteResult leg = find_shortest_path_astar(
+                RouteResult leg = find_shortest_path_bidir_astar(
                     waypoint_nodes[i], waypoint_nodes[j], mode, use_turn_penalties
                 );
                 if (leg.found) {

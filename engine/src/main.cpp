@@ -29,38 +29,48 @@ void benchmark_landmark(
 ) {
     auto [start_id, start_err] = kdtree.find_nearest(pair.origin_lat, pair.origin_lon);
     auto [end_id, end_err] = kdtree.find_nearest(pair.dest_lat, pair.dest_lon);
+    (void)start_err;
+    (void)end_err;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     RouteResult dij = router.find_shortest_path(start_id, end_id, mode, true);
     auto t1 = std::chrono::high_resolution_clock::now();
 
     auto t2 = std::chrono::high_resolution_clock::now();
-    RouteResult astar = router.find_shortest_path_astar(start_id, end_id, mode, true);
+    RouteResult bdij = router.find_shortest_path_bidir_dijkstra(start_id, end_id, mode, true);
     auto t3 = std::chrono::high_resolution_clock::now();
 
+    auto t4 = std::chrono::high_resolution_clock::now();
+    RouteResult astar = router.find_shortest_path_astar(start_id, end_id, mode, true);
+    auto t5 = std::chrono::high_resolution_clock::now();
+
+    auto t6 = std::chrono::high_resolution_clock::now();
+    RouteResult bastar = router.find_shortest_path_bidir_astar(start_id, end_id, mode, true);
+    auto t7 = std::chrono::high_resolution_clock::now();
+
     double dij_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-    double astar_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
+    double bdij_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
+    double astar_us = std::chrono::duration<double, std::micro>(t5 - t4).count();
+    double bastar_us = std::chrono::duration<double, std::micro>(t7 - t6).count();
 
     std::cout << "=== " << pair.origin_name << " -> " << pair.dest_name << " ===\n";
-    if (!dij.found || !astar.found) {
+    if (!dij.found || !bdij.found || !astar.found || !bastar.found) {
         std::cout << "  Route not found.\n\n";
         return;
     }
 
-    double node_reduction = 100.0 * (1.0 - static_cast<double>(astar.nodes_explored) /
-                                           static_cast<double>(dij.nodes_explored));
-    bool exact_match = std::abs(dij.total_time_s - astar.total_time_s) < 1e-3 &&
-                       std::abs(dij.total_distance_m - astar.total_distance_m) < 1e-2;
+    bool exact_match = std::abs(dij.total_time_s - bdij.total_time_s) < 1e-3 &&
+                       std::abs(dij.total_time_s - astar.total_time_s) < 1e-3 &&
+                       std::abs(dij.total_time_s - bastar.total_time_s) < 1e-3;
 
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "  Distance / Time   : " << (astar.total_distance_m / 1000.0) << " km | "
-              << (astar.total_time_s / 60.0) << " min (incl. "
-              << astar.total_turn_penalty_s << "s turn delay, Optimality: "
+    std::cout << "  Distance / Time   : " << (bastar.total_distance_m / 1000.0) << " km | "
+              << (bastar.total_time_s / 60.0) << " min (Optimality across all 4: "
               << (exact_match ? "EXACT MATCH" : "MISMATCH") << ")\n"
-              << "  Dijkstra Explored : " << dij.nodes_explored << " edges in " << dij_us << " us\n"
-              << "  A* Explored       : " << astar.nodes_explored << " edges in " << astar_us << " us\n"
-              << "  Node Reduction    : " << node_reduction << "% fewer states ("
-              << (dij_us / astar_us) << "x faster)\n\n";
+              << "  Dijkstra          : " << dij.nodes_explored << " states in " << dij_us << " us\n"
+              << "  Bidir Dijkstra    : " << bdij.nodes_explored << " states in " << bdij_us << " us\n"
+              << "  A* (Haversine)    : " << astar.nodes_explored << " states in " << astar_us << " us\n"
+              << "  Bidir A*          : " << bastar.nodes_explored << " states in " << bastar_us << " us\n\n";
 }
 
 void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& router) {
@@ -70,7 +80,7 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         {"Jaipur Airport (JAI)", 26.8289, 75.8056, "Nahargarh Fort", 26.9373, 75.8155}
     };
 
-    std::cout << "--- JAIPUR EDGE-BASED LANDMARK BENCHMARK (WITH TURN PENALTIES) ---\n\n";
+    std::cout << "--- JAIPUR 4-ALGORITHM LANDMARK BENCHMARK (EDGE-BASED) ---\n\n";
     for (const auto& pair : routes) {
         benchmark_landmark(kdtree, router, pair, RoutingMode::FASTEST_TIME);
     }
@@ -78,11 +88,10 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     std::mt19937 rng(42);
     std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(jaipur.nodes.size() - 1));
 
-    uint64_t total_dij_nodes = 0;
-    uint64_t total_astar_nodes = 0;
-    double total_dij_us = 0.0;
-    double total_astar_us = 0.0;
+    uint64_t sum_dij = 0, sum_bdij = 0, sum_astar = 0, sum_bastar = 0;
+    double us_dij = 0.0, us_bdij = 0.0, us_astar = 0.0, us_bastar = 0.0;
     int valid_queries = 0;
+    int mismatches = 0;
 
     while (valid_queries < 100) {
         uint32_t u = dist(rng);
@@ -94,29 +103,45 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         auto t0 = std::chrono::high_resolution_clock::now();
         RouteResult dij = router.find_shortest_path(u, v, RoutingMode::FASTEST_TIME, true);
         auto t1 = std::chrono::high_resolution_clock::now();
-
         if (!dij.found) {
             continue;
         }
 
         auto t2 = std::chrono::high_resolution_clock::now();
-        RouteResult astar = router.find_shortest_path_astar(u, v, RoutingMode::FASTEST_TIME, true);
+        RouteResult bdij = router.find_shortest_path_bidir_dijkstra(u, v, RoutingMode::FASTEST_TIME, true);
         auto t3 = std::chrono::high_resolution_clock::now();
 
-        total_dij_nodes += dij.nodes_explored;
-        total_astar_nodes += astar.nodes_explored;
-        total_dij_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
-        total_astar_us += std::chrono::duration<double, std::micro>(t3 - t2).count();
+        auto t4 = std::chrono::high_resolution_clock::now();
+        RouteResult astar = router.find_shortest_path_astar(u, v, RoutingMode::FASTEST_TIME, true);
+        auto t5 = std::chrono::high_resolution_clock::now();
+
+        auto t6 = std::chrono::high_resolution_clock::now();
+        RouteResult bastar = router.find_shortest_path_bidir_astar(u, v, RoutingMode::FASTEST_TIME, true);
+        auto t7 = std::chrono::high_resolution_clock::now();
+
+        if (std::abs(dij.total_time_s - bdij.total_time_s) > 1e-3 ||
+            std::abs(dij.total_time_s - astar.total_time_s) > 1e-3 ||
+            std::abs(dij.total_time_s - bastar.total_time_s) > 1e-3) {
+            ++mismatches;
+        }
+
+        sum_dij += dij.nodes_explored;
+        sum_bdij += bdij.nodes_explored;
+        sum_astar += astar.nodes_explored;
+        sum_bastar += bastar.nodes_explored;
+
+        us_dij += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        us_bdij += std::chrono::duration<double, std::micro>(t3 - t2).count();
+        us_astar += std::chrono::duration<double, std::micro>(t5 - t4).count();
+        us_bastar += std::chrono::duration<double, std::micro>(t7 - t6).count();
         ++valid_queries;
     }
 
-    double avg_reduction = 100.0 * (1.0 - static_cast<double>(total_astar_nodes) /
-                                          static_cast<double>(total_dij_nodes));
-
-    std::cout << "--- 100 RANDOM JAIPUR QUERIES SUMMARY ---\n"
-              << "  Avg Dijkstra States : " << (total_dij_nodes / 100) << " (" << (total_dij_us / 100.0) << " us)\n"
-              << "  Avg A* States       : " << (total_astar_nodes / 100) << " (" << (total_astar_us / 100.0) << " us)\n"
-              << "  Avg State Reduction : " << avg_reduction << "% fewer edge transitions explored\n";
+    std::cout << "--- 100 RANDOM JAIPUR QUERIES SUMMARY (MISMATCHES: " << mismatches << ") ---\n"
+              << "  Dijkstra       : " << (sum_dij / 100) << " states (" << (us_dij / 100.0) << " us)\n"
+              << "  Bidir Dijkstra : " << (sum_bdij / 100) << " states (" << (us_bdij / 100.0) << " us)\n"
+              << "  A*             : " << (sum_astar / 100) << " states (" << (us_astar / 100.0) << " us)\n"
+              << "  Bidir A*       : " << (sum_bastar / 100) << " states (" << (us_bastar / 100.0) << " us)\n";
 }
 
 std::vector<Node> build_polyline(
@@ -177,11 +202,11 @@ void print_geojson_multistop(
     RoutingMode mode = (mode_str == "distance")
         ? RoutingMode::SHORTEST_DISTANCE
         : RoutingMode::FASTEST_TIME;
-    const bool use_astar = (algo != "dijkstra");
 
     std::vector<uint32_t> wp_nodes(waypoints.size());
     for (size_t i = 0; i < waypoints.size(); ++i) {
         auto [nid, snap_m] = kdtree.find_nearest(waypoints[i].lat, waypoints[i].lon);
+        (void)snap_m;
         wp_nodes[i] = nid;
     }
 
@@ -196,13 +221,14 @@ void print_geojson_multistop(
     std::vector<RouteResult> routes;
     std::vector<std::vector<Node>> polylines;
     std::vector<std::vector<DirectionStep>> all_steps;
-    std::vector<uint32_t> combined_explored;
+    std::vector<uint32_t> combined_explored_fwd;
+    std::vector<uint32_t> combined_explored_bwd;
     uint32_t total_states_explored = 0;
     bool found = false;
 
     if (waypoints.size() == 2) {
         routes = router.find_alternative_routes(
-            wp_nodes[0], wp_nodes[1], mode, use_turn_penalties, use_astar, 3
+            wp_nodes[0], wp_nodes[1], mode, use_turn_penalties, algo, 3
         );
         found = !routes.empty() && routes[0].found;
         polylines.resize(routes.size());
@@ -213,7 +239,8 @@ void print_geojson_multistop(
             total_states_explored += routes[r].nodes_explored;
         }
         if (found) {
-            combined_explored = routes[0].explored_nodes;
+            combined_explored_fwd = routes[0].explored_nodes;
+            combined_explored_bwd = routes[0].explored_nodes_backward;
         }
     } else {
         RouteResult combined;
@@ -225,10 +252,7 @@ void print_geojson_multistop(
             uint32_t u = wp_nodes[order[leg]];
             uint32_t v = wp_nodes[order[leg + 1]];
 
-            RouteResult leg_res = use_astar
-                ? router.find_shortest_path_astar(u, v, mode, use_turn_penalties)
-                : router.find_shortest_path(u, v, mode, use_turn_penalties);
-
+            RouteResult leg_res = router.find_route_by_algo(u, v, mode, use_turn_penalties, algo);
             if (!leg_res.found) {
                 combined.found = false;
                 break;
@@ -238,10 +262,15 @@ void print_geojson_multistop(
             combined.total_time_s += leg_res.total_time_s;
             combined.total_turn_penalty_s += leg_res.total_turn_penalty_s;
             combined.nodes_explored += leg_res.nodes_explored;
-            combined_explored.insert(
-                combined_explored.end(),
+            combined_explored_fwd.insert(
+                combined_explored_fwd.end(),
                 leg_res.explored_nodes.begin(),
                 leg_res.explored_nodes.end()
+            );
+            combined_explored_bwd.insert(
+                combined_explored_bwd.end(),
+                leg_res.explored_nodes_backward.begin(),
+                leg_res.explored_nodes_backward.end()
             );
 
             std::vector<Node> leg_poly = build_polyline(graph, u, v, leg_res);
@@ -368,10 +397,19 @@ void print_geojson_multistop(
         }
 
         std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
-        for (size_t i = 0; i < combined_explored.size(); ++i) {
-            const Node& node = graph.nodes[combined_explored[i]];
+        for (size_t i = 0; i < combined_explored_fwd.size(); ++i) {
+            const Node& node = graph.nodes[combined_explored_fwd[i]];
             std::cout << "[" << node.lon << "," << node.lat << "]";
-            if (i + 1 < combined_explored.size()) {
+            if (i + 1 < combined_explored_fwd.size()) {
+                std::cout << ",";
+            }
+        }
+        std::cout << "]}},"
+                  << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored_backward\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
+        for (size_t i = 0; i < combined_explored_bwd.size(); ++i) {
+            const Node& node = graph.nodes[combined_explored_bwd[i]];
+            std::cout << "[" << node.lon << "," << node.lat << "]";
+            if (i + 1 < combined_explored_bwd.size()) {
                 std::cout << ",";
             }
         }

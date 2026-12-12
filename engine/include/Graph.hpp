@@ -43,8 +43,40 @@ public:
     std::vector<Node> nodes;
     std::vector<uint32_t> offsets;
     std::vector<Edge> edges;
+    std::vector<uint32_t> edge_sources;
+    std::vector<uint32_t> rev_offsets;
+    std::vector<uint32_t> rev_edges;
     std::vector<Node> geom_points;
     std::vector<char> string_pool;
+
+    void build_reverse_index() {
+        const size_t num_nodes = nodes.size();
+        const size_t num_edges = edges.size();
+
+        edge_sources.resize(num_edges);
+        rev_offsets.assign(num_nodes + 1, 0);
+        rev_edges.resize(num_edges);
+
+        for (uint32_t u = 0; u < static_cast<uint32_t>(num_nodes); ++u) {
+            for (uint32_t e = offsets[u]; e < offsets[u + 1]; ++e) {
+                edge_sources[e] = u;
+                ++rev_offsets[edges[e].target + 1];
+            }
+        }
+
+        for (size_t v = 0; v < num_nodes; ++v) {
+            rev_offsets[v + 1] += rev_offsets[v];
+        }
+
+        std::vector<uint32_t> cursor(
+            rev_offsets.begin(),
+            rev_offsets.begin() + static_cast<std::ptrdiff_t>(num_nodes)
+        );
+        for (uint32_t e = 0; e < static_cast<uint32_t>(num_edges); ++e) {
+            const uint32_t target = edges[e].target;
+            rev_edges[cursor[target]++] = e;
+        }
+    }
 
     void load_from_binary(const std::string& filepath) {
         std::ifstream in(filepath, std::ios::binary);
@@ -76,6 +108,8 @@ public:
         if (!in) {
             throw std::runtime_error("Truncated MTRT v2 binary data in: " + filepath);
         }
+
+        build_reverse_index();
     }
 
     std::string_view street_name(uint32_t name_offset) const {

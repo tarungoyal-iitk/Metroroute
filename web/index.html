@@ -188,9 +188,11 @@
 
     <div class="row">
       <select id="algo">
-        <option value="astar">A* (Haversine)</option>
-        <option value="dijkstra">Dijkstra</option>
-      </select>
+     <option value="bidir_astar">Bidirectional A*</option>
+     <option value="astar">A* (Unidirectional)</option>
+     <option value="bidir_dijkstra">Bidirectional Dijkstra</option>
+     <option value="dijkstra">Dijkstra (Unidirectional)</option>
+   </select>
       <select id="mode">
         <option value="time">Fastest Time</option>
         <option value="distance">Shortest Distance</option>
@@ -413,16 +415,27 @@
       const showExplored = document.getElementById("showExplored").checked;
 
       if (showExplored) {
-        const exploredFeatures = lastGeoJson.features.filter(f => f.properties.role === "explored");
-        exploredLayer = L.geoJSON(exploredFeatures, {
-          pointToLayer: (feature, latlng) => L.circleMarker(latlng, {
-            radius: 2.2,
-            fillColor: algo === "astar" ? "#38bdf8" : "#fbbf24",
-            color: "transparent",
-            fillOpacity: 0.45
-          })
-        }).addTo(map);
-      }
+     const isDijkstra = algo.includes("dijkstra");
+     const fwdFeatures = lastGeoJson.features.filter(f => f.properties.role === "explored");
+     const bwdFeatures = lastGeoJson.features.filter(f => f.properties.role === "explored_backward");
+     const fwdLayer = L.geoJSON(fwdFeatures, {
+       pointToLayer: (feature, latlng) => L.circleMarker(latlng, {
+         radius: 2.2,
+         fillColor: isDijkstra ? "#fbbf24" : "#38bdf8",
+         color: "transparent",
+         fillOpacity: 0.45
+       })
+     });
+     const bwdLayer = L.geoJSON(bwdFeatures, {
+       pointToLayer: (feature, latlng) => L.circleMarker(latlng, {
+         radius: 2.2,
+         fillColor: "#c084fc",
+         color: "transparent",
+         fillOpacity: 0.5
+       })
+     });
+     exploredLayer = L.layerGroup([fwdLayer, bwdLayer]).addTo(map);
+   }
 
       const altFeatures = lastGeoJson.features.filter(
         f => f.properties.role === "route" && f.properties.route_index !== selectedRouteIndex
