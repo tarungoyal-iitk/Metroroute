@@ -42,10 +42,21 @@ struct CHStats {
     double build_time_ms = 0.0;
 };
 
+struct CHQueryResult {
+    bool found = false;
+    double cost = std::numeric_limits<double>::infinity();
+    std::vector<uint32_t> unpacked_edges;
+    uint32_t nodes_explored = 0;
+    uint32_t stalled_nodes = 0;
+    std::vector<uint32_t> explored_fwd;
+    std::vector<uint32_t> explored_bwd;
+};
+
 class ContractionHierarchy {
 private:
     static constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
     static constexpr float INF_F = std::numeric_limits<float>::infinity();
+    static constexpr double INF_D = std::numeric_limits<double>::infinity();
 
     struct AdjEntry {
         uint32_t neighbor = 0;
@@ -63,6 +74,43 @@ private:
                 dist[idx] = INF_F;
             }
             touched.clear();
+        }
+    };
+
+    struct QueryWorkspace {
+        std::vector<double> dist_f;
+        std::vector<double> dist_b;
+        std::vector<uint32_t> parent_f_node;
+        std::vector<uint32_t> parent_f_edge;
+        std::vector<uint32_t> parent_b_node;
+        std::vector<uint32_t> parent_b_edge;
+        std::vector<uint32_t> touched_f;
+        std::vector<uint32_t> touched_b;
+
+        void ensure_size(size_t n) {
+            if (dist_f.size() < n) {
+                dist_f.assign(n, INF_D);
+                dist_b.assign(n, INF_D);
+                parent_f_node.assign(n, NONE);
+                parent_f_edge.assign(n, NONE);
+                parent_b_node.assign(n, NONE);
+                parent_b_edge.assign(n, NONE);
+            }
+        }
+
+        void reset() {
+            for (uint32_t idx : touched_f) {
+                dist_f[idx] = INF_D;
+                parent_f_node[idx] = NONE;
+                parent_f_edge[idx] = NONE;
+            }
+            for (uint32_t idx : touched_b) {
+                dist_b[idx] = INF_D;
+                parent_b_node[idx] = NONE;
+                parent_b_edge[idx] = NONE;
+            }
+            touched_f.clear();
+            touched_b.clear();
         }
     };
 
@@ -88,7 +136,7 @@ private:
     ) const {
         ws.reset();
 
-        using HeapItem = std::pair<float, uint32_t>; // (distance, (hops << 24) | node)
+        using HeapItem = std::pair<float, uint32_t>;
         std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
 
         ws.dist[source] = 0.0f;
@@ -218,7 +266,6 @@ public:
         std::vector<std::vector<AdjEntry>> active_out(n);
         std::vector<std::vector<AdjEntry>> active_in(n);
 
-        // Collapse parallel edges to minimum weight while keeping exact CSR edge IDs
         std::vector<std::pair<uint32_t, uint32_t>> temp_edges;
         for (uint32_t u = 0; u < static_cast<uint32_t>(n); ++u) {
             temp_edges.clear();
@@ -283,8 +330,6 @@ public:
             pq.push({compute_priority(v), v});
         }
 
-        std::vector<std::pair<uint32_t, std::vector<CHEdge>>> up_adj(n);
-        std::vector<std::pair<uint32_t, std::vector<CHEdge>>> down_adj(n);
         std::vector<std::vector<CHEdge>> final_up(n);
         std::vector<std::vector<CHEdge>> final_down(n);
 
@@ -313,7 +358,6 @@ public:
             }
             (void)cached_prio;
 
-            // Contract node v
             contracted[v] = 1;
             node_rank[v] = current_rank++;
             contraction_order.push_back(v);
@@ -350,14 +394,12 @@ public:
                 }
             }
 
-            // Record final upward/downward edges incident to v and detach v from neighbors
             const uint32_t next_lvl = node_level[v] + 1;
             for (const AdjEntry& in_e : active_in[v]) {
                 const uint32_t u = in_e.neighbor;
                 if (contracted[u]) {
                     continue;
                 }
-                // Edge u -> v has rank[u] > rank[v]: downward edge indexed at target v
                 final_down[v].push_back({
                     u, all_raw_edges[in_e.raw_edge_id].weight, in_e.raw_edge_id
                 });
@@ -377,7 +419,6 @@ public:
                 if (contracted[w]) {
                     continue;
                 }
-                // Edge v -> w has rank[v] < rank[w]: upward edge indexed at source v
                 final_up[v].push_back({
                     w, all_raw_edges[out_e.raw_edge_id].weight, out_e.raw_edge_id
                 });
@@ -395,7 +436,6 @@ public:
             std::vector<AdjEntry>().swap(active_in[v]);
             std::vector<AdjEntry>().swap(active_out[v]);
 
-            // Insert or relax shortcuts (u -> w)
             for (const PendingShortcut& sc : pending) {
                 auto& out_u = active_out[sc.u];
                 auto it_out = std::find_if(
@@ -433,7 +473,6 @@ public:
             }
         }
 
-        // Pack upward and downward DAGs into flat CSR arrays
         up_offsets.assign(n + 1, 0);
         down_offsets.assign(n + 1, 0);
         for (size_t u = 0; u < n; ++u) {
@@ -490,106 +529,206 @@ public:
         unpack_recursive(raw_edge_id, out_orig_edges);
     }
 
-    // Verifies up-down shortest path cost and unpacks shortcuts into base CSR edges
-    double verify_up_down_cost(
+    CHQueryResult query(
         uint32_t start_node,
         uint32_t end_node,
-        std::vector<uint32_t>* unpacked_edges = nullptr
+        bool stall_on_demand = true
     ) const {
+        CHQueryResult res;
         const size_t n = node_rank.size();
         if (start_node >= n || end_node >= n) {
-            return INF_F;
+            return res;
         }
         if (start_node == end_node) {
-            if (unpacked_edges != nullptr) {
-                unpacked_edges->clear();
-            }
-            return 0.0;
+            res.found = true;
+            res.cost = 0.0;
+            res.nodes_explored = 1;
+            res.explored_fwd.push_back(start_node);
+            return res;
         }
 
-        std::vector<double> dist_f(n, std::numeric_limits<double>::infinity());
-        std::vector<double> dist_b(n, std::numeric_limits<double>::infinity());
-        std::vector<uint32_t> parent_f_edge(n, NONE);
-        std::vector<uint32_t> parent_b_edge(n, NONE);
-        std::vector<uint32_t> parent_f_node(n, NONE);
-        std::vector<uint32_t> parent_b_node(n, NONE);
+        thread_local QueryWorkspace ws;
+        ws.ensure_size(n);
+        ws.reset();
 
         using State = std::pair<double, uint32_t>;
         std::priority_queue<State, std::vector<State>, std::greater<State>> pq_f;
         std::priority_queue<State, std::vector<State>, std::greater<State>> pq_b;
 
-        dist_f[start_node] = 0.0;
+        ws.dist_f[start_node] = 0.0;
+        ws.touched_f.push_back(start_node);
         pq_f.push({0.0, start_node});
-        while (!pq_f.empty()) {
-            const auto [d, u] = pq_f.top();
-            pq_f.pop();
-            if (d > dist_f[u]) {
-                continue;
-            }
-            for (uint32_t i = up_offsets[u]; i < up_offsets[u + 1]; ++i) {
-                const CHEdge& e = up_edges[i];
-                const double nd = d + static_cast<double>(e.weight);
-                if (nd < dist_f[e.target]) {
-                    dist_f[e.target] = nd;
-                    parent_f_node[e.target] = u;
-                    parent_f_edge[e.target] = e.raw_edge_id;
-                    pq_f.push({nd, e.target});
-                }
-            }
-        }
 
-        dist_b[end_node] = 0.0;
+        ws.dist_b[end_node] = 0.0;
+        ws.touched_b.push_back(end_node);
         pq_b.push({0.0, end_node});
-        while (!pq_b.empty()) {
-            const auto [d, v] = pq_b.top();
-            pq_b.pop();
-            if (d > dist_b[v]) {
-                continue;
+
+        double best_mu = INF_D;
+        uint32_t meet_node = NONE;
+
+        while (!pq_f.empty() || !pq_b.empty()) {
+            const double min_f = pq_f.empty() ? INF_D : pq_f.top().first;
+            const double min_b = pq_b.empty() ? INF_D : pq_b.top().first;
+            if (min_f >= best_mu && min_b >= best_mu) {
+                break;
             }
-            for (uint32_t i = down_offsets[v]; i < down_offsets[v + 1]; ++i) {
-                const CHEdge& e = down_edges[i];
-                const double nd = d + static_cast<double>(e.weight);
-                if (nd < dist_b[e.target]) {
-                    dist_b[e.target] = nd;
-                    parent_b_node[e.target] = v;
-                    parent_b_edge[e.target] = e.raw_edge_id;
-                    pq_b.push({nd, e.target});
+
+            const bool step_forward = !pq_f.empty() &&
+                                      (pq_b.empty() || pq_f.top().first <= pq_b.top().first);
+
+            if (step_forward) {
+                const auto [d, u] = pq_f.top();
+                pq_f.pop();
+
+                if (d > ws.dist_f[u]) {
+                    continue;
+                }
+
+                if (std::isfinite(ws.dist_b[u])) {
+                    const double total = d + ws.dist_b[u];
+                    if (total < best_mu) {
+                        best_mu = total;
+                        meet_node = u;
+                    }
+                }
+
+                if (stall_on_demand) {
+                    bool stalled = false;
+                    for (uint32_t i = down_offsets[u]; i < down_offsets[u + 1]; ++i) {
+                        const CHEdge& in_up = down_edges[i];
+                        const uint32_t w = in_up.target;
+                        if (ws.dist_f[w] + static_cast<double>(in_up.weight) < d - 1e-6) {
+                            stalled = true;
+                            break;
+                        }
+                    }
+                    if (stalled) {
+                        ++res.stalled_nodes;
+                        continue;
+                    }
+                }
+
+                ++res.nodes_explored;
+                res.explored_fwd.push_back(u);
+
+                for (uint32_t i = up_offsets[u]; i < up_offsets[u + 1]; ++i) {
+                    const CHEdge& e = up_edges[i];
+                    const double nd = d + static_cast<double>(e.weight);
+                    if (nd < ws.dist_f[e.target]) {
+                        if (!std::isfinite(ws.dist_f[e.target])) {
+                            ws.touched_f.push_back(e.target);
+                        }
+                        ws.dist_f[e.target] = nd;
+                        ws.parent_f_node[e.target] = u;
+                        ws.parent_f_edge[e.target] = e.raw_edge_id;
+                        pq_f.push({nd, e.target});
+
+                        if (std::isfinite(ws.dist_b[e.target])) {
+                            const double total = nd + ws.dist_b[e.target];
+                            if (total < best_mu) {
+                                best_mu = total;
+                                meet_node = e.target;
+                            }
+                        }
+                    }
+                }
+            } else {
+                const auto [d, v] = pq_b.top();
+                pq_b.pop();
+
+                if (d > ws.dist_b[v]) {
+                    continue;
+                }
+
+                if (std::isfinite(ws.dist_f[v])) {
+                    const double total = ws.dist_f[v] + d;
+                    if (total < best_mu) {
+                        best_mu = total;
+                        meet_node = v;
+                    }
+                }
+
+                if (stall_on_demand) {
+                    bool stalled = false;
+                    for (uint32_t i = up_offsets[v]; i < up_offsets[v + 1]; ++i) {
+                        const CHEdge& out_up = up_edges[i];
+                        const uint32_t w = out_up.target;
+                        if (ws.dist_b[w] + static_cast<double>(out_up.weight) < d - 1e-6) {
+                            stalled = true;
+                            break;
+                        }
+                    }
+                    if (stalled) {
+                        ++res.stalled_nodes;
+                        continue;
+                    }
+                }
+
+                ++res.nodes_explored;
+                res.explored_bwd.push_back(v);
+
+                for (uint32_t i = down_offsets[v]; i < down_offsets[v + 1]; ++i) {
+                    const CHEdge& e = down_edges[i];
+                    const double nd = d + static_cast<double>(e.weight);
+                    if (nd < ws.dist_b[e.target]) {
+                        if (!std::isfinite(ws.dist_b[e.target])) {
+                            ws.touched_b.push_back(e.target);
+                        }
+                        ws.dist_b[e.target] = nd;
+                        ws.parent_b_node[e.target] = v;
+                        ws.parent_b_edge[e.target] = e.raw_edge_id;
+                        pq_b.push({nd, e.target});
+
+                        if (std::isfinite(ws.dist_f[e.target])) {
+                            const double total = ws.dist_f[e.target] + nd;
+                            if (total < best_mu) {
+                                best_mu = total;
+                                meet_node = e.target;
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        double best = std::numeric_limits<double>::infinity();
-        uint32_t meet = NONE;
-        for (uint32_t x = 0; x < static_cast<uint32_t>(n); ++x) {
-            if (std::isfinite(dist_f[x]) && std::isfinite(dist_b[x])) {
-                const double total = dist_f[x] + dist_b[x];
-                if (total < best) {
-                    best = total;
-                    meet = x;
-                }
-            }
+        if (meet_node == NONE || !std::isfinite(best_mu)) {
+            ws.reset();
+            return res;
         }
 
-        if (meet != NONE && unpacked_edges != nullptr) {
-            unpacked_edges->clear();
-            std::vector<uint32_t> up_raw;
-            uint32_t curr = meet;
-            while (curr != start_node && parent_f_edge[curr] != NONE) {
-                up_raw.push_back(parent_f_edge[curr]);
-                curr = parent_f_node[curr];
-            }
-            std::reverse(up_raw.begin(), up_raw.end());
-            for (uint32_t rid : up_raw) {
-                unpack_raw_edge(rid, *unpacked_edges);
-            }
+        res.found = true;
+        res.cost = best_mu;
 
-            curr = meet;
-            while (curr != end_node && parent_b_edge[curr] != NONE) {
-                unpack_raw_edge(parent_b_edge[curr], *unpacked_edges);
-                curr = parent_b_node[curr];
-            }
+        std::vector<uint32_t> up_raw;
+        uint32_t curr = meet_node;
+        while (curr != start_node && ws.parent_f_edge[curr] != NONE) {
+            up_raw.push_back(ws.parent_f_edge[curr]);
+            curr = ws.parent_f_node[curr];
+        }
+        std::reverse(up_raw.begin(), up_raw.end());
+        for (uint32_t rid : up_raw) {
+            unpack_recursive(rid, res.unpacked_edges);
         }
 
-        return best;
+        curr = meet_node;
+        while (curr != end_node && ws.parent_b_edge[curr] != NONE) {
+            unpack_recursive(ws.parent_b_edge[curr], res.unpacked_edges);
+            curr = ws.parent_b_node[curr];
+        }
+
+        ws.reset();
+        return res;
+    }
+
+    double verify_up_down_cost(
+        uint32_t start_node,
+        uint32_t end_node,
+        std::vector<uint32_t>* unpacked_edges = nullptr
+    ) const {
+        CHQueryResult res = query(start_node, end_node, true);
+        if (unpacked_edges != nullptr) {
+            *unpacked_edges = std::move(res.unpacked_edges);
+        }
+        return res.cost;
     }
 };

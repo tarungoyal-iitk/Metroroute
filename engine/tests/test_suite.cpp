@@ -360,6 +360,14 @@ void test_contraction_hierarchy_construction(const Graph& graph, const Router& r
             continue;
         }
 
+        CHQueryResult q_stalled = ch.query(s, t, true);
+        CHQueryResult q_full = ch.query(s, t, false);
+        CHECK(q_stalled.found && q_full.found, "Both stalled and unstalled CH queries must succeed");
+        CHECK(std::abs(q_stalled.cost - q_full.cost) < 1e-3,
+              "Stall-on-Demand CH cost must exactly match unstalled CH cost");
+        CHECK(q_stalled.nodes_explored <= q_full.nodes_explored,
+              "Stall-on-Demand must explore no more nodes than unstalled CH");
+
         std::vector<uint32_t> unpacked;
         double ch_time = ch.verify_up_down_cost(s, t, &unpacked);
         CHECK(std::abs(ch_time - ref.total_time_s) < 1e-2,

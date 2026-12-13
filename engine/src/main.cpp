@@ -47,9 +47,11 @@ void benchmark_landmark(
     auto [bastar, bastar_us] = run_timed([&] { return router.find_shortest_path_bidir_astar(start_id, end_id, mode, true); });
     auto [alt, alt_us] = run_timed([&] { return router.find_shortest_path_alt(start_id, end_id, mode, true); });
     auto [balt, balt_us] = run_timed([&] { return router.find_shortest_path_bidir_alt(start_id, end_id, mode, true); });
+    auto [ch_res, ch_us] = run_timed([&] { return router.find_shortest_path_ch(start_id, end_id, mode, false); });
+    RouteResult base_dij = router.find_shortest_path(start_id, end_id, mode, false);
 
     std::cout << "=== " << pair.origin_name << " -> " << pair.dest_name << " ===\n";
-    if (!dij.found || !balt.found) {
+    if (!dij.found || !balt.found || !ch_res.found) {
         std::cout << "  Route not found.\n\n";
         return;
     }
@@ -58,18 +60,20 @@ void benchmark_landmark(
                        std::abs(dij.total_time_s - astar.total_time_s) < 1e-3 &&
                        std::abs(dij.total_time_s - bastar.total_time_s) < 1e-3 &&
                        std::abs(dij.total_time_s - alt.total_time_s) < 1e-3 &&
-                       std::abs(dij.total_time_s - balt.total_time_s) < 1e-3;
+                       std::abs(dij.total_time_s - balt.total_time_s) < 1e-3 &&
+                       std::abs(base_dij.total_time_s - ch_res.total_time_s) < 1e-2;
 
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Distance / Time   : " << (balt.total_distance_m / 1000.0) << " km | "
-              << (balt.total_time_s / 60.0) << " min (Optimality across all 6: "
+              << (balt.total_time_s / 60.0) << " min (Optimality across all 7: "
               << (exact_match ? "EXACT MATCH" : "MISMATCH") << ")\n"
               << "  Dijkstra          : " << dij.nodes_explored << " states in " << dij_us << " us\n"
               << "  Bidir Dijkstra    : " << bdij.nodes_explored << " states in " << bdij_us << " us\n"
               << "  A* (Haversine)    : " << astar.nodes_explored << " states in " << astar_us << " us\n"
               << "  Bidir A*          : " << bastar.nodes_explored << " states in " << bastar_us << " us\n"
               << "  ALT (16 Landmarks): " << alt.nodes_explored << " states in " << alt_us << " us\n"
-              << "  Bidir ALT         : " << balt.nodes_explored << " states in " << balt_us << " us\n\n";
+              << "  Bidir ALT         : " << balt.nodes_explored << " states in " << balt_us << " us\n"
+              << "  CH (Stall-on-Dem.): " << ch_res.nodes_explored << " nodes in " << ch_us << " us\n\n";
 }
 
 void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& router) {
@@ -80,12 +84,14 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     };
 
     const double mb = static_cast<double>(jaipur.get_mapped_bytes()) / (1024.0 * 1024.0);
+    const CHStats& ch_st = router.get_ch_stats();
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "--- 6-ALGORITHM BENCHMARK | "
+    std::cout << "--- 7-ALGORITHM BENCHMARK | "
               << jaipur.nodes.size() << " nodes, " << jaipur.edges.size() << " edges ("
               << mb << " MB) ---\n"
               << "--- Zero-Copy mmap(): " << jaipur.get_mmap_load_us()
-              << " us | ALT Landmarks (16): " << router.get_landmark_build_ms() << " ms ---\n\n";
+              << " us | ALT Landmarks (16): " << router.get_landmark_build_ms()
+              << " ms | CH Build: " << ch_st.build_time_ms << " ms ---\n\n";
 
     for (const auto& pair : routes) {
         benchmark_landmark(kdtree, router, pair, RoutingMode::FASTEST_TIME);
@@ -94,8 +100,8 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     std::mt19937 rng(42);
     std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(jaipur.nodes.size() - 1));
 
-    uint64_t sum_dij = 0, sum_bdij = 0, sum_astar = 0, sum_bastar = 0, sum_alt = 0, sum_balt = 0;
-    double us_dij = 0.0, us_bdij = 0.0, us_astar = 0.0, us_bastar = 0.0, us_alt = 0.0, us_balt = 0.0;
+    uint64_t sum_dij = 0, sum_bdij = 0, sum_astar = 0, sum_bastar = 0, sum_alt = 0, sum_balt = 0, sum_ch = 0;
+    double us_dij = 0.0, us_bdij = 0.0, us_astar = 0.0, us_bastar = 0.0, us_alt = 0.0, us_balt = 0.0, us_ch = 0.0;
     int valid_queries = 0;
     int mismatches = 0;
 
@@ -133,11 +139,17 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         RouteResult balt = router.find_shortest_path_bidir_alt(u, v, RoutingMode::FASTEST_TIME, true);
         auto t11 = std::chrono::high_resolution_clock::now();
 
+        auto t12 = std::chrono::high_resolution_clock::now();
+        RouteResult ch_res = router.find_shortest_path_ch(u, v, RoutingMode::FASTEST_TIME, false);
+        auto t13 = std::chrono::high_resolution_clock::now();
+        RouteResult base_dij = router.find_shortest_path(u, v, RoutingMode::FASTEST_TIME, false);
+
         if (std::abs(dij.total_time_s - bdij.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - astar.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - bastar.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - alt.total_time_s) > 1e-3 ||
-            std::abs(dij.total_time_s - balt.total_time_s) > 1e-3) {
+            std::abs(dij.total_time_s - balt.total_time_s) > 1e-3 ||
+            std::abs(base_dij.total_time_s - ch_res.total_time_s) > 1e-2) {
             ++mismatches;
         }
 
@@ -147,6 +159,7 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         sum_bastar += bastar.nodes_explored;
         sum_alt += alt.nodes_explored;
         sum_balt += balt.nodes_explored;
+        sum_ch += ch_res.nodes_explored;
 
         us_dij += std::chrono::duration<double, std::micro>(t1 - t0).count();
         us_bdij += std::chrono::duration<double, std::micro>(t3 - t2).count();
@@ -154,8 +167,13 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         us_bastar += std::chrono::duration<double, std::micro>(t7 - t6).count();
         us_alt += std::chrono::duration<double, std::micro>(t9 - t8).count();
         us_balt += std::chrono::duration<double, std::micro>(t11 - t10).count();
+        us_ch += std::chrono::duration<double, std::micro>(t13 - t12).count();
         ++valid_queries;
     }
+
+    const double expansion_pct = (ch_st.original_edges > 0)
+        ? (100.0 * static_cast<double>(ch_st.shortcut_edges) / static_cast<double>(ch_st.original_edges))
+        : 0.0;
 
     std::cout << "--- 100 RANDOM QUERIES SUMMARY (MISMATCHES: " << mismatches << ") ---\n"
               << "  Dijkstra       : " << (sum_dij / 100) << " states (" << (us_dij / 100.0) << " us)\n"
@@ -163,23 +181,16 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
               << "  A* (Haversine) : " << (sum_astar / 100) << " states (" << (us_astar / 100.0) << " us)\n"
               << "  Bidir A*       : " << (sum_bastar / 100) << " states (" << (us_bastar / 100.0) << " us)\n"
               << "  ALT            : " << (sum_alt / 100) << " states (" << (us_alt / 100.0) << " us)\n"
-              << "  Bidir ALT      : " << (sum_balt / 100) << " states (" << (us_balt / 100.0) << " us)\n";
-
-    ContractionHierarchy ch;
-    ch.build(jaipur, CHWeightMode::FASTEST_TIME);
-    const CHStats& ch_st = ch.stats();
-    const double expansion_pct = (ch_st.original_edges > 0)
-        ? (100.0 * static_cast<double>(ch_st.shortcut_edges) / static_cast<double>(ch_st.original_edges))
-        : 0.0;
-
-    std::cout << "\n--- CONTRACTION HIERARCHIES (CH) PREPROCESSING SUMMARY ---\n"
+              << "  Bidir ALT      : " << (sum_balt / 100) << " states (" << (us_balt / 100.0) << " us)\n"
+              << "  CH (Stall-on-D): " << (sum_ch / 100) << " nodes (" << (us_ch / 100.0) << " us)\n\n"
+              << "--- CONTRACTION HIERARCHIES (CH) SUMMARY ---\n"
               << "  Build Time     : " << ch_st.build_time_ms << " ms\n"
               << "  Base Edges     : " << ch_st.original_edges << "\n"
               << "  Shortcuts Added: " << ch_st.shortcut_edges
               << " (+" << expansion_pct << "% graph expansion)\n"
               << "  Up / Down Edges: " << ch_st.up_edge_count << " / " << ch_st.down_edge_count << "\n"
               << "  Max Hierarchy  : Level " << ch_st.max_level << "\n";
-        }
+}
 
 
 std::vector<Node> build_polyline(

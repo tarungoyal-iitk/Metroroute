@@ -2,6 +2,7 @@
 
 #include "Directions.hpp"
 #include "Graph.hpp"
+#include "ContractionHierarchy.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -55,6 +56,8 @@ private:
 
     LandmarkTable landmarks_time;
     LandmarkTable landmarks_dist;
+    ContractionHierarchy ch_time;
+    ContractionHierarchy ch_dist;
 
     static double haversine_meters(const Node& a, const Node& b) {
         constexpr double EARTH_RADIUS_M = 6371000.0;
@@ -687,6 +690,14 @@ private:
                 start_node, end_node, mode, use_turn_penalties, HeuristicType::NONE, edge_multiplier
             );
         }
+        if (algo == "ch") {
+         if (!edge_multiplier.empty()) {
+             return run_bidir_edge_search(
+                 start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, edge_multiplier
+             );
+         }
+         return find_shortest_path_ch(start_node, end_node, mode, use_turn_penalties);
+     }
         return run_edge_search(
             start_node, end_node, mode, use_turn_penalties, HeuristicType::HAVERSINE, edge_multiplier
         );
@@ -729,7 +740,46 @@ public:
         precompute_landmarks_for_mode(RoutingMode::SHORTEST_DISTANCE, landmarks_dist);
         auto t1 = std::chrono::high_resolution_clock::now();
         landmark_build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        ch_time.build(graph, CHWeightMode::FASTEST_TIME);
+        ch_dist.build(graph, CHWeightMode::SHORTEST_DISTANCE);
     }
+    const CHStats& get_ch_stats(RoutingMode mode = RoutingMode::FASTEST_TIME) const noexcept {
+     return (mode == RoutingMode::FASTEST_TIME) ? ch_time.stats() : ch_dist.stats();
+ }
+
+ RouteResult find_shortest_path_ch(
+     uint32_t start_node,
+     uint32_t end_node,
+     RoutingMode mode = RoutingMode::FASTEST_TIME,
+     bool use_turn_penalties = true
+ ) const {
+     if (start_node >= graph.nodes.size() || end_node >= graph.nodes.size()) {
+         return {};
+     }
+     if (start_node == end_node) {
+         return {true, {start_node}, {}, 0.0, 0.0, 0.0, 1, {start_node}, {}};
+     }
+
+     const ContractionHierarchy& ch = (mode == RoutingMode::FASTEST_TIME) ? ch_time : ch_dist;
+     CHQueryResult q = ch.query(start_node, end_node, true);
+     if (!q.found) {
+         return {
+             false, {}, {}, 0.0, 0.0, 0.0,
+             q.nodes_explored, std::move(q.explored_fwd), std::move(q.explored_bwd)
+         };
+     }
+
+     return build_result_from_edges(
+         start_node,
+         std::move(q.unpacked_edges),
+         mode,
+         use_turn_penalties,
+         q.nodes_explored,
+         std::move(q.explored_fwd),
+         std::move(q.explored_bwd)
+     );
+ }
 
     double get_landmark_build_ms() const {
         return landmark_build_ms;
@@ -827,7 +877,7 @@ public:
         uint32_t end_node,
         RoutingMode mode = RoutingMode::FASTEST_TIME,
         bool use_turn_penalties = true,
-        const std::string& algo = "bidir_alt",
+        const std::string& algo = "ch",
         size_t max_routes = 3
     ) const {
         std::vector<RouteResult> results;
