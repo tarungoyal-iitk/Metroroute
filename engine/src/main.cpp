@@ -78,9 +78,13 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         {"Jaipur Airport (JAI)", 26.8289, 75.8056, "Nahargarh Fort", 26.9373, 75.8155}
     };
 
+    const double mb = static_cast<double>(jaipur.get_mapped_bytes()) / (1024.0 * 1024.0);
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "--- JAIPUR 6-ALGORITHM LANDMARK BENCHMARK (ALT PRECOMPUTED IN "
-              << router.get_landmark_build_ms() << " ms) ---\n\n";
+    std::cout << "--- 6-ALGORITHM BENCHMARK | "
+              << jaipur.nodes.size() << " nodes, " << jaipur.edges.size() << " edges ("
+              << mb << " MB) ---\n"
+              << "--- Zero-Copy mmap(): " << jaipur.get_mmap_load_us()
+              << " us | ALT Landmarks (16): " << router.get_landmark_build_ms() << " ms ---\n\n";
 
     for (const auto& pair : routes) {
         benchmark_landmark(kdtree, router, pair, RoutingMode::FASTEST_TIME);
@@ -152,7 +156,7 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         ++valid_queries;
     }
 
-    std::cout << "--- 100 RANDOM JAIPUR QUERIES SUMMARY (MISMATCHES: " << mismatches << ") ---\n"
+    std::cout << "--- 100 RANDOM QUERIES SUMMARY (MISMATCHES: " << mismatches << ") ---\n"
               << "  Dijkstra       : " << (sum_dij / 100) << " states (" << (us_dij / 100.0) << " us)\n"
               << "  Bidir Dijkstra : " << (sum_bdij / 100) << " states (" << (us_bdij / 100.0) << " us)\n"
               << "  A* (Haversine) : " << (sum_astar / 100) << " states (" << (us_astar / 100.0) << " us)\n"
@@ -445,15 +449,37 @@ void print_geojson_multistop(
 }
 
 int main(int argc, char* argv[]) {
+    const char* env_graph = std::getenv("METROROUTE_GRAPH");
+    std::string graph_path = (env_graph != nullptr && env_graph[0] != '\0')
+        ? std::string(env_graph)
+        : "../data/graph.bin";
+
+    bool serve_mode = false;
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--serve") {
+            serve_mode = true;
+        } else if (arg == "--graph" && i + 1 < argc) {
+            graph_path = argv[++i];
+        } else {
+            positional.push_back(std::move(arg));
+        }
+    }
+
+    if (!serve_mode && positional.size() == 1) {
+        graph_path = positional[0];
+    }
+
     Graph jaipur;
-    jaipur.load_from_binary("../data/graph.bin");
+    jaipur.load_from_binary(graph_path);
 
     KDTree kdtree;
     kdtree.build(jaipur.nodes);
 
     Router router(jaipur);
 
-    if (argc == 2 && std::string(argv[1]) == "--serve") {
+    if (serve_mode) {
         std::string cmd;
         while (std::cin >> cmd) {
             if (cmd == "ROUTE") {
@@ -479,14 +505,14 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (argc == 7 || argc == 8) {
+    if (positional.size() == 6 || positional.size() == 7) {
         std::vector<Node> waypoints = {
-            {std::stod(argv[1]), std::stod(argv[2])},
-            {std::stod(argv[3]), std::stod(argv[4])}
+            {std::stod(positional[0]), std::stod(positional[1])},
+            {std::stod(positional[2]), std::stod(positional[3])}
         };
-        std::string algo = argv[5];
-        std::string mode = argv[6];
-        bool use_turns = (argc == 8) ? (std::stoi(argv[7]) != 0) : true;
+        std::string algo = positional[4];
+        std::string mode = positional[5];
+        bool use_turns = (positional.size() == 7) ? (std::stoi(positional[6]) != 0) : true;
 
         print_geojson_multistop(
             jaipur, kdtree, router,

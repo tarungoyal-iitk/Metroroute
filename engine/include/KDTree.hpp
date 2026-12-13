@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <limits>
 #include <numbers>
 #include <numeric>
@@ -118,8 +119,8 @@ private:
     }
 
 public:
-    void build(const std::vector<Node>& nodes) {
-        pts = nodes;
+    void build(std::span<const Node> nodes) {
+        pts.assign(nodes.begin(), nodes.end());
         tree.clear();
         tree.reserve(pts.size());
         if (pts.empty()) {

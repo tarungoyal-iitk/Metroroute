@@ -1,11 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
+#include <fcntl.h>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 #pragma pack(push, 1)
@@ -39,15 +46,88 @@ static_assert(sizeof(Node) == 16, "Node must be 16 bytes");
 static_assert(sizeof(Edge) == 24, "Edge must be 24 bytes");
 
 class Graph {
+private:
+    const uint8_t* mapped_data = nullptr;
+    size_t mapped_size = 0;
+    double mmap_load_us = 0.0;
+
+    void close_mapping() noexcept {
+        if (mapped_data != nullptr && mapped_size > 0) {
+            ::munmap(const_cast<uint8_t*>(mapped_data), mapped_size);
+        }
+        mapped_data = nullptr;
+        mapped_size = 0;
+        nodes = {};
+        offsets = {};
+        edges = {};
+        geom_points = {};
+        string_pool = {};
+    }
+
 public:
-    std::vector<Node> nodes;
-    std::vector<uint32_t> offsets;
-    std::vector<Edge> edges;
+    std::span<const Node> nodes;
+    std::span<const uint32_t> offsets;
+    std::span<const Edge> edges;
     std::vector<uint32_t> edge_sources;
     std::vector<uint32_t> rev_offsets;
     std::vector<uint32_t> rev_edges;
-    std::vector<Node> geom_points;
-    std::vector<char> string_pool;
+    std::span<const Node> geom_points;
+    std::span<const char> string_pool;
+
+    Graph() = default;
+    ~Graph() {
+        close_mapping();
+    }
+
+    Graph(const Graph&) = delete;
+    Graph& operator=(const Graph&) = delete;
+
+    Graph(Graph&& other) noexcept
+        : mapped_data(other.mapped_data),
+          mapped_size(other.mapped_size),
+          mmap_load_us(other.mmap_load_us),
+          nodes(other.nodes),
+          offsets(other.offsets),
+          edges(other.edges),
+          edge_sources(std::move(other.edge_sources)),
+          rev_offsets(std::move(other.rev_offsets)),
+          rev_edges(std::move(other.rev_edges)),
+          geom_points(other.geom_points),
+          string_pool(other.string_pool) {
+        other.mapped_data = nullptr;
+        other.mapped_size = 0;
+        other.nodes = {};
+        other.offsets = {};
+        other.edges = {};
+        other.geom_points = {};
+        other.string_pool = {};
+    }
+
+    Graph& operator=(Graph&& other) noexcept {
+        if (this != &other) {
+            close_mapping();
+            mapped_data = other.mapped_data;
+            mapped_size = other.mapped_size;
+            mmap_load_us = other.mmap_load_us;
+            nodes = other.nodes;
+            offsets = other.offsets;
+            edges = other.edges;
+            edge_sources = std::move(other.edge_sources);
+            rev_offsets = std::move(other.rev_offsets);
+            rev_edges = std::move(other.rev_edges);
+            geom_points = other.geom_points;
+            string_pool = other.string_pool;
+
+            other.mapped_data = nullptr;
+            other.mapped_size = 0;
+            other.nodes = {};
+            other.offsets = {};
+            other.edges = {};
+            other.geom_points = {};
+            other.string_pool = {};
+        }
+        return *this;
+    }
 
     void build_reverse_index() {
         const size_t num_nodes = nodes.size();
@@ -79,43 +159,97 @@ public:
     }
 
     void load_from_binary(const std::string& filepath) {
-        std::ifstream in(filepath, std::ios::binary);
-        if (!in) {
+        close_mapping();
+        auto t0 = std::chrono::high_resolution_clock::now();
+
+        const int fd = ::open(filepath.c_str(), O_RDONLY);
+        if (fd < 0) {
             throw std::runtime_error("Failed to open graph binary: " + filepath);
         }
 
-        FileHeader header{};
-        in.read(reinterpret_cast<char*>(&header), sizeof(FileHeader));
-        if (!in || std::strncmp(header.magic, "MTRT", 4) != 0 || header.version != 2) {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(FileHeader))) {
+            ::close(fd);
+            throw std::runtime_error("Invalid or empty graph binary: " + filepath);
+        }
+
+        const size_t file_bytes = static_cast<size_t>(st.st_size);
+        void* ptr = ::mmap(nullptr, file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+
+        if (ptr == MAP_FAILED) {
+            throw std::runtime_error("mmap() failed for graph binary: " + filepath);
+        }
+
+        mapped_data = static_cast<const uint8_t*>(ptr);
+        mapped_size = file_bytes;
+        ::madvise(const_cast<uint8_t*>(mapped_data), mapped_size, MADV_WILLNEED);
+
+        const auto* header = reinterpret_cast<const FileHeader*>(mapped_data);
+        if (std::strncmp(header->magic, "MTRT", 4) != 0 || header->version != 2) {
+            close_mapping();
             throw std::runtime_error("Invalid or unsupported MTRT binary header in: " + filepath);
         }
 
-        nodes.resize(header.num_nodes);
-        offsets.resize(static_cast<size_t>(header.num_nodes) + 1);
-        edges.resize(header.num_edges);
-        geom_points.resize(header.num_geom_points);
-        string_pool.resize(static_cast<size_t>(header.string_pool_bytes) + 1, '\0');
+        const size_t n_nodes = header->num_nodes;
+        const size_t n_edges = header->num_edges;
+        const size_t n_geom = header->num_geom_points;
+        const size_t str_bytes = header->string_pool_bytes;
 
-        in.read(reinterpret_cast<char*>(nodes.data()), nodes.size() * sizeof(Node));
-        in.read(reinterpret_cast<char*>(offsets.data()), offsets.size() * sizeof(uint32_t));
-        in.read(reinterpret_cast<char*>(edges.data()), edges.size() * sizeof(Edge));
-        in.read(reinterpret_cast<char*>(geom_points.data()), geom_points.size() * sizeof(Node));
+        const size_t nodes_offset = sizeof(FileHeader);
+        const size_t offsets_offset = nodes_offset + n_nodes * sizeof(Node);
+        const size_t edges_offset = offsets_offset + (n_nodes + 1) * sizeof(uint32_t);
+        const size_t geom_offset = edges_offset + n_edges * sizeof(Edge);
+        const size_t str_offset = geom_offset + n_geom * sizeof(Node);
+        const size_t expected_size = str_offset + str_bytes;
 
-        if (header.string_pool_bytes > 0) {
-            in.read(string_pool.data(), header.string_pool_bytes);
-        }
-
-        if (!in) {
+        if (mapped_size < expected_size) {
+            close_mapping();
             throw std::runtime_error("Truncated MTRT v2 binary data in: " + filepath);
         }
 
+        nodes = std::span<const Node>(
+            reinterpret_cast<const Node*>(mapped_data + nodes_offset),
+            n_nodes
+        );
+        offsets = std::span<const uint32_t>(
+            reinterpret_cast<const uint32_t*>(mapped_data + offsets_offset),
+            n_nodes + 1
+        );
+        edges = std::span<const Edge>(
+            reinterpret_cast<const Edge*>(mapped_data + edges_offset),
+            n_edges
+        );
+        geom_points = std::span<const Node>(
+            reinterpret_cast<const Node*>(mapped_data + geom_offset),
+            n_geom
+        );
+        string_pool = std::span<const char>(
+            reinterpret_cast<const char*>(mapped_data + str_offset),
+            str_bytes
+        );
+
+        auto t1 = std::chrono::high_resolution_clock::now();
+        mmap_load_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+
         build_reverse_index();
+    }
+
+    double get_mmap_load_us() const noexcept {
+        return mmap_load_us;
+    }
+
+    size_t get_mapped_bytes() const noexcept {
+        return mapped_size;
     }
 
     std::string_view street_name(uint32_t name_offset) const {
         if (name_offset >= string_pool.size()) {
             return "Unnamed Road";
         }
-        return std::string_view(&string_pool[name_offset]);
+        const char* start = string_pool.data() + name_offset;
+        const char* end = string_pool.data() + string_pool.size();
+        const char* nul = std::find(start, end, '\0');
+        return std::string_view(start, static_cast<size_t>(nul - start));
     }
 };
