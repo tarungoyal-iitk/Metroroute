@@ -1,4 +1,5 @@
 #include "Directions.hpp"
+#include "ContractionHierarchy.hpp"
 #include "Graph.hpp"
 #include "KDTree.hpp"
 #include "Router.hpp"
@@ -294,6 +295,89 @@ void test_multistop_tsp_optimizer(const KDTree& kdtree, const Router& router) {
               << ((unoptimized_s - optimized_s) / 60.0) << " min)\n";
 }
 
+void test_contraction_hierarchy_construction(const Graph& graph, const Router& router) {
+    std::cout << "[7/7] Testing Contraction Hierarchies node ordering & shortcut exactness...\n";
+
+    ContractionHierarchy ch;
+    ch.build(graph, CHWeightMode::FASTEST_TIME);
+
+    const CHStats& st = ch.stats();
+    const auto& ranks = ch.ranks();
+    const auto& up_off = ch.forward_offsets();
+    const auto& up_ed = ch.forward_edges();
+    const auto& dn_off = ch.backward_offsets();
+    const auto& dn_ed = ch.backward_edges();
+
+    CHECK(st.num_nodes == graph.nodes.size(), "CH node count must match graph");
+    CHECK(ch.order().size() == graph.nodes.size(), "All nodes must be contracted");
+
+    std::vector<uint32_t> sorted_ranks = ranks;
+    std::sort(sorted_ranks.begin(), sorted_ranks.end());
+    bool rank_perm = true;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(sorted_ranks.size()); ++i) {
+        if (sorted_ranks[i] != i) {
+            rank_perm = false;
+            break;
+        }
+    }
+    CHECK(rank_perm, "CH node ranks must form a permutation of 0..V-1");
+
+    bool up_dag_valid = true;
+    for (uint32_t u = 0; u < static_cast<uint32_t>(graph.nodes.size()); ++u) {
+        for (uint32_t i = up_off[u]; i < up_off[u + 1]; ++i) {
+            if (ranks[u] >= ranks[up_ed[i].target]) {
+                up_dag_valid = false;
+                break;
+            }
+        }
+    }
+    CHECK(up_dag_valid, "Every upward CH edge must strictly increase node rank");
+
+    bool down_dag_valid = true;
+    for (uint32_t v = 0; v < static_cast<uint32_t>(graph.nodes.size()); ++v) {
+        for (uint32_t i = dn_off[v]; i < dn_off[v + 1]; ++i) {
+            if (ranks[dn_ed[i].target] <= ranks[v]) {
+                down_dag_valid = false;
+                break;
+            }
+        }
+    }
+    CHECK(down_dag_valid, "Every downward CH edge must strictly decrease node rank");
+
+    std::mt19937 rng(18018);
+    std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(graph.nodes.size() - 1));
+
+    int verified = 0;
+    while (verified < 30) {
+        uint32_t s = dist(rng);
+        uint32_t t = dist(rng);
+        if (s == t) {
+            continue;
+        }
+
+        RouteResult ref = router.find_shortest_path(s, t, RoutingMode::FASTEST_TIME, false);
+        if (!ref.found) {
+            continue;
+        }
+
+        std::vector<uint32_t> unpacked;
+        double ch_time = ch.verify_up_down_cost(s, t, &unpacked);
+        CHECK(std::abs(ch_time - ref.total_time_s) < 1e-2,
+              "CH up-down shortcut distance must match exact Dijkstra distance");
+        CHECK(!unpacked.empty(), "Unpacked CH path must contain base CSR edges");
+        CHECK(graph.edge_sources[unpacked.front()] == s &&
+              graph.edges[unpacked.back()].target == t,
+              "Unpacked CH edge chain must start at s and end at t");
+        ++verified;
+    }
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "  CH Built in " << st.build_time_ms << " ms | Base edges: " << st.original_edges
+              << " | Shortcuts added: " << st.shortcut_edges
+              << " | Max level: " << st.max_level << "\n";
+}
+
+
 int main(int argc, char* argv[]) {
     const std::string graph_path = (argc > 1) ? argv[1] : "../data/graph.bin";
 
@@ -313,6 +397,7 @@ int main(int argc, char* argv[]) {
     test_edge_based_optimality_and_continuity(jaipur, router);
     test_alternative_routes(jaipur, kdtree, router);
     test_multistop_tsp_optimizer(kdtree, router);
+    test_contraction_hierarchy_construction(jaipur, router);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

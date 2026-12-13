@@ -1,6 +1,7 @@
 #include "Directions.hpp"
 #include "Graph.hpp"
 #include "KDTree.hpp"
+#include "ContractionHierarchy.hpp"
 #include "Router.hpp"
 #include <chrono>
 #include <cmath>
@@ -163,7 +164,23 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
               << "  Bidir A*       : " << (sum_bastar / 100) << " states (" << (us_bastar / 100.0) << " us)\n"
               << "  ALT            : " << (sum_alt / 100) << " states (" << (us_alt / 100.0) << " us)\n"
               << "  Bidir ALT      : " << (sum_balt / 100) << " states (" << (us_balt / 100.0) << " us)\n";
-}
+
+    ContractionHierarchy ch;
+    ch.build(jaipur, CHWeightMode::FASTEST_TIME);
+    const CHStats& ch_st = ch.stats();
+    const double expansion_pct = (ch_st.original_edges > 0)
+        ? (100.0 * static_cast<double>(ch_st.shortcut_edges) / static_cast<double>(ch_st.original_edges))
+        : 0.0;
+
+    std::cout << "\n--- CONTRACTION HIERARCHIES (CH) PREPROCESSING SUMMARY ---\n"
+              << "  Build Time     : " << ch_st.build_time_ms << " ms\n"
+              << "  Base Edges     : " << ch_st.original_edges << "\n"
+              << "  Shortcuts Added: " << ch_st.shortcut_edges
+              << " (+" << expansion_pct << "% graph expansion)\n"
+              << "  Up / Down Edges: " << ch_st.up_edge_count << " / " << ch_st.down_edge_count << "\n"
+              << "  Max Hierarchy  : Level " << ch_st.max_level << "\n";
+        }
+
 
 std::vector<Node> build_polyline(
     const Graph& graph,
