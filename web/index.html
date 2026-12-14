@@ -175,6 +175,11 @@
   <div class="panel">
     <h1>MetroRoute Jaipur</h1>
     <div class="subtitle">Multi-Stop TSP &amp; Edge-Expanded C++20 Engine</div>
+    <div id="engineTelemetry" style="margin-top:8px; padding:8px 10px; background:rgba(15,23,42,0.65); border:1px solid rgba(148,163,184,0.2); border-radius:6px; font-size:11.5px; color:#cbd5e1; line-height:1.5;">
+   <div><strong>Search Split:</strong> <span id="statFrontier">-</span></div>
+   <div><strong>Zero-Copy mmap:</strong> <span id="statMmap">-</span></div>
+   <div><strong>CH Hierarchy:</strong> <span id="statCh">-</span></div>
+ </div>
 
     <div class="row">
       <select id="preset">
@@ -413,7 +418,20 @@
         });
         return;
       }
+      const p = lastGeoJson.properties || {};
+      const fwdCnt = p.explored_fwd_count ?? 0;
+      const bwdCnt = p.explored_bwd_count ?? 0;
+      document.getElementById("statFrontier").textContent =
+        bwdCnt > 0 ? `${fwdCnt.toLocaleString()} fwd / ${bwdCnt.toLocaleString()} bwd` : `${fwdCnt.toLocaleString()} fwd`;
 
+      const gUs = (p.graph_mmap_us ?? 0).toFixed(0);
+      const chUs = (p.ch_mmap_us ?? 0).toFixed(0);
+      document.getElementById("statMmap").textContent =
+        p.ch_from_mmap ? `Graph ${gUs} µs | CH ${chUs} µs` : `Graph ${gUs} µs (CH built in RAM)`;
+
+      const sc = (p.ch_shortcuts ?? 0).toLocaleString();
+      document.getElementById("statCh").textContent = `${sc} shortcuts active`;
+      
       const algo = lastGeoJson.properties.algorithm;
       const showExplored = document.getElementById("showExplored").checked;
 

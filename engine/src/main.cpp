@@ -382,10 +382,19 @@ void print_geojson_multistop(
     std::cout << "],"
               << "\"distance_m\":" << (found ? routes[0].total_distance_m : 0.0) << ","
               << "\"time_s\":" << (found ? routes[0].total_time_s : 0.0) << ","
-              << "\"turn_penalty_s\":" << (found ? routes[0].total_turn_penalty_s : 0.0) << ","
-              << "\"nodes_explored\":" << total_states_explored << ","
+              << "\"turn_penalty_s\":" << (found ? routes[0].total_turn_penalty_s : 0.0) << "," ;
+
+              const CHStats& active_ch = router.get_ch_stats(mode);
+
+    std::cout << "\"nodes_explored\":" << total_states_explored << ","
+              << "\"explored_fwd_count\":" << combined_explored_fwd.size() << ","
+              << "\"explored_bwd_count\":" << combined_explored_bwd.size() << ","
               << "\"total_nodes\":" << graph.edges.size() << ","
               << "\"latency_us\":" << latency_us << ","
+              << "\"graph_mmap_us\":" << graph.get_mmap_load_us() << ","
+              << "\"ch_mmap_us\":" << router.get_ch_mmap_us() << ","
+              << "\"ch_from_mmap\":" << (active_ch.loaded_from_mmap ? "true" : "false") << ","
+              << "\"ch_shortcuts\":" << active_ch.shortcut_edges << ","
               << "\"routes\":[";
 
     for (size_t r = 0; r < routes.size(); ++r) {
