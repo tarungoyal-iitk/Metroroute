@@ -7,3 +7,5 @@ engine/router
 .vscode/
 cache/
 data/graph_regional.bin
+data/graph_regional.bin.ch
+data/*.ch

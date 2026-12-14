@@ -87,11 +87,16 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     const CHStats& ch_st = router.get_ch_stats();
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "--- 7-ALGORITHM BENCHMARK | "
-              << jaipur.nodes.size() << " nodes, " << jaipur.edges.size() << " edges ("
-              << mb << " MB) ---\n"
-              << "--- Zero-Copy mmap(): " << jaipur.get_mmap_load_us()
-              << " us | ALT Landmarks (16): " << router.get_landmark_build_ms()
-              << " ms | CH Build: " << ch_st.build_time_ms << " ms ---\n\n";
+           << jaipur.nodes.size() << " nodes, " << jaipur.edges.size() << " edges ("
+           << mb << " MB) ---\n"
+           << "--- Graph mmap(): " << jaipur.get_mmap_load_us() << " us | CH: ";
+    if (ch_st.loaded_from_mmap) {
+        const double ch_mb = static_cast<double>(router.get_ch_archive_bytes()) / (1024.0 * 1024.0);
+        std::cout << "Zero-Copy mmap() in " << router.get_ch_mmap_us()
+                  << " us (" << ch_mb << " MB) ---\n\n";
+    } else {
+     std::cout << "Built & Serialized in " << ch_st.build_time_ms << " ms ---\n\n";
+    }
 
     for (const auto& pair : routes) {
         benchmark_landmark(kdtree, router, pair, RoutingMode::FASTEST_TIME);
@@ -483,11 +488,14 @@ int main(int argc, char* argv[]) {
         : "../data/graph.bin";
 
     bool serve_mode = false;
+    bool rebuild_ch = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--serve") {
-            serve_mode = true;
+         serve_mode = true;
+        } else if (arg == "--rebuild-ch") {
+            rebuild_ch = true;
         } else if (arg == "--graph" && i + 1 < argc) {
             graph_path = argv[++i];
         } else {
@@ -505,7 +513,8 @@ int main(int argc, char* argv[]) {
     KDTree kdtree;
     kdtree.build(jaipur.nodes);
 
-    Router router(jaipur);
+    const std::string ch_cache_path = graph_path + ".ch";
+    Router router(jaipur, ch_cache_path, rebuild_ch);
 
     if (serve_mode) {
         std::string cmd;

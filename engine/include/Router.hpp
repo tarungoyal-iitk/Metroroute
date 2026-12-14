@@ -56,6 +56,7 @@ private:
 
     LandmarkTable landmarks_time;
     LandmarkTable landmarks_dist;
+    CHArchive ch_archive;
     ContractionHierarchy ch_time;
     ContractionHierarchy ch_dist;
 
@@ -720,30 +721,52 @@ private:
     }
 
 public:
-    explicit Router(const Graph& g) : graph(g) {
-        double detected_max_speed = 0.0;
+    explicit Router(
+     const Graph& g,
+     const std::string& ch_cache_path = "",
+     bool force_rebuild_ch = false
+ ) : graph(g) {
+     double detected_max_speed = 0.0;
 
-        for (const Edge& edge : graph.edges) {
-            if (edge.travel_time_s > 0.0f && edge.distance_m > 0.0f) {
-                double speed = static_cast<double>(edge.distance_m) /
-                               static_cast<double>(edge.travel_time_s);
-                if (speed > detected_max_speed) {
-                    detected_max_speed = speed;
-                }
-            }
-        }
+     for (const Edge& edge : graph.edges) {
+         if (edge.travel_time_s > 0.0f && edge.distance_m > 0.0f) {
+             double speed = static_cast<double>(edge.distance_m) /
+                            static_cast<double>(edge.travel_time_s);
+             if (speed > detected_max_speed) {
+                 detected_max_speed = speed;
+             }
+         }
+     }
 
-        if (detected_max_speed > 0.0) max_speed_mps = detected_max_speed;
+     if (detected_max_speed > 0.0) max_speed_mps = detected_max_speed;
 
-        auto t0 = std::chrono::high_resolution_clock::now();
-        precompute_landmarks_for_mode(RoutingMode::FASTEST_TIME, landmarks_time);
-        precompute_landmarks_for_mode(RoutingMode::SHORTEST_DISTANCE, landmarks_dist);
-        auto t1 = std::chrono::high_resolution_clock::now();
-        landmark_build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+     auto t0 = std::chrono::high_resolution_clock::now();
+     precompute_landmarks_for_mode(RoutingMode::FASTEST_TIME, landmarks_time);
+     precompute_landmarks_for_mode(RoutingMode::SHORTEST_DISTANCE, landmarks_dist);
+     auto t1 = std::chrono::high_resolution_clock::now();
+     landmark_build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        ch_time.build(graph, CHWeightMode::FASTEST_TIME);
-        ch_dist.build(graph, CHWeightMode::SHORTEST_DISTANCE);
-    }
+     bool loaded = false;
+     if (!ch_cache_path.empty() && !force_rebuild_ch) {
+         loaded = ch_archive.load_from_binary(ch_cache_path, graph, ch_time, ch_dist);
+     }
+
+     if (!loaded) {
+         ch_time.build(graph, CHWeightMode::FASTEST_TIME);
+         ch_dist.build(graph, CHWeightMode::SHORTEST_DISTANCE);
+         if (!ch_cache_path.empty()) {
+             CHArchive::save_to_binary(ch_cache_path, graph, ch_time, ch_dist);
+         }
+     }
+ }
+
+ double get_ch_mmap_us() const noexcept {
+     return ch_archive.get_mmap_load_us();
+ }
+
+ size_t get_ch_archive_bytes() const noexcept {
+     return ch_archive.get_mapped_bytes();
+ }
     const CHStats& get_ch_stats(RoutingMode mode = RoutingMode::FASTEST_TIME) const noexcept {
      return (mode == RoutingMode::FASTEST_TIME) ? ch_time.stats() : ch_dist.stats();
  }

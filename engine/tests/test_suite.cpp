@@ -311,7 +311,7 @@ void test_contraction_hierarchy_construction(const Graph& graph, const Router& r
     CHECK(st.num_nodes == graph.nodes.size(), "CH node count must match graph");
     CHECK(ch.order().size() == graph.nodes.size(), "All nodes must be contracted");
 
-    std::vector<uint32_t> sorted_ranks = ranks;
+    std::vector<uint32_t> sorted_ranks(ranks.begin(), ranks.end());
     std::sort(sorted_ranks.begin(), sorted_ranks.end());
     bool rank_perm = true;
     for (uint32_t i = 0; i < static_cast<uint32_t>(sorted_ranks.size()); ++i) {
@@ -385,6 +385,63 @@ void test_contraction_hierarchy_construction(const Graph& graph, const Router& r
               << " | Max level: " << st.max_level << "\n";
 }
 
+void test_ch_binary_serialization(const Graph& graph) {
+    std::cout << "[8/8] Testing MTRC v1 Contraction Hierarchies zero-copy serialization...\n";
+
+    ContractionHierarchy ch_time;
+    ContractionHierarchy ch_dist;
+    ch_time.build(graph, CHWeightMode::FASTEST_TIME);
+    ch_dist.build(graph, CHWeightMode::SHORTEST_DISTANCE);
+
+    const std::string tmp_ch = "/tmp/metroroute_test.ch";
+    CHArchive::save_to_binary(tmp_ch, graph, ch_time, ch_dist);
+
+    CHArchive archive;
+    ContractionHierarchy mapped_time;
+    ContractionHierarchy mapped_dist;
+    const bool ok = archive.load_from_binary(tmp_ch, graph, mapped_time, mapped_dist);
+
+    CHECK(ok, "CHArchive::load_from_binary must succeed on valid MTRC v1 file");
+    CHECK(mapped_time.stats().loaded_from_mmap, "Mapped time CH must report loaded_from_mmap = true");
+    CHECK(mapped_dist.stats().loaded_from_mmap, "Mapped dist CH must report loaded_from_mmap = true");
+    CHECK(mapped_time.stats().shortcut_edges == ch_time.stats().shortcut_edges,
+          "Mapped shortcut count must match in-memory built CH");
+
+    std::mt19937 rng(20020);
+    std::uniform_int_distribution<uint32_t> dist(0, static_cast<uint32_t>(graph.nodes.size() - 1));
+
+    int verified = 0;
+    while (verified < 25) {
+        uint32_t s = dist(rng);
+        uint32_t t = dist(rng);
+        if (s == t) {
+            continue;
+        }
+
+        CHQueryResult mem_t = ch_time.query(s, t, true);
+        if (!mem_t.found) {
+            continue;
+        }
+        CHQueryResult map_t = mapped_time.query(s, t, true);
+        CHQueryResult mem_d = ch_dist.query(s, t, true);
+        CHQueryResult map_d = mapped_dist.query(s, t, true);
+
+        CHECK(map_t.found && map_d.found, "Mapped CH queries must succeed");
+        CHECK(std::abs(mem_t.cost - map_t.cost) < 1e-4,
+              "Zero-copy mapped time CH cost must match in-memory CH");
+        CHECK(std::abs(mem_d.cost - map_d.cost) < 1e-3,
+              "Zero-copy mapped distance CH cost must match in-memory CH");
+        CHECK(mem_t.unpacked_edges == map_t.unpacked_edges,
+              "Zero-copy mapped CH unpacked edge path must match byte-for-byte");
+        ++verified;
+    }
+
+    std::remove(tmp_ch.c_str());
+    std::cout << std::fixed << std::setprecision(2)
+              << "  CH Archive mapped in " << archive.get_mmap_load_us() << " us ("
+              << (static_cast<double>(archive.get_mapped_bytes()) / (1024.0 * 1024.0)) << " MB)\n";
+}
+
 
 int main(int argc, char* argv[]) {
     const std::string graph_path = (argc > 1) ? argv[1] : "../data/graph.bin";
@@ -406,6 +463,7 @@ int main(int argc, char* argv[]) {
     test_alternative_routes(jaipur, kdtree, router);
     test_multistop_tsp_optimizer(kdtree, router);
     test_contraction_hierarchy_construction(jaipur, router);
+    test_ch_binary_serialization(jaipur);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
