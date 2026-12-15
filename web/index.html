@@ -459,7 +459,11 @@
         p.ch_from_mmap ? `Graph ${gUs} µs | CH ${chUs} µs` : `Graph ${gUs} µs (CH built in RAM)`;
 
       const sc = (p.ch_shortcuts ?? 0).toLocaleString();
-      document.getElementById("statCh").textContent = `${sc} shortcuts active`;
+      const cchMs = p.cch_customize_ms ?? 0;
+      document.getElementById("statCh").textContent =
+        (p.traffic_preset && p.traffic_preset !== "clear") || (p.active_incidents ?? 0) > 0
+          ? `CCH Active (${cchMs.toFixed(1)} ms customize)`
+          : `${sc} shortcuts active`;
       
       const algo = lastGeoJson.properties.algorithm;
       const showExplored = document.getElementById("showExplored").checked;
@@ -524,7 +528,7 @@
         }
       }).addTo(map);
     }
-    
+
     async function refreshTrafficOverlay() {
       if (trafficLayer) {
         map.removeLayer(trafficLayer);

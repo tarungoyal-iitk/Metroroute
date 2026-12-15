@@ -34,7 +34,7 @@ private:
     std::vector<float> multipliers;
     std::vector<TrafficIncident> incidents;
     bool active = false;
-
+    uint64_t version_ = 1;
     static double haversine_meters(double lat1, double lon1, double lat2, double lon2) {
         constexpr double EARTH_RADIUS_M = 6371000.0;
         constexpr double DEG_TO_RAD = std::numbers::pi / 180.0;
@@ -177,33 +177,40 @@ public:
         if (preset == "morning_rush" || preset == "evening_rush" || preset == "monsoon") {
             current_preset = preset;
         } else {
-            current_preset = "clear";
-        }
-        recompute_multipliers();
+             current_preset = "clear";
+            }
+         recompute_multipliers();
+         ++version_;
     }
 
-    void add_incident(
-        double lat,
-        double lon,
-        double radius_m = 450.0,
-        float multiplier = 4.5f,
-        const std::string& label = "Traffic Incident"
-    ) {
-        const float clamped_mult = std::max(1.2f, multiplier);
-        const double clamped_rad = std::clamp(radius_m, 50.0, 5000.0);
-        TrafficIncident inc{lat, lon, clamped_rad, clamped_mult, label};
-        incidents.push_back(inc);
-        apply_incident_to_array(inc);
-        active = true;
+     void add_incident(
+         double lat,
+         double lon,
+         double radius_m = 450.0,
+          float multiplier = 4.5f,
+          const std::string& label = "Traffic Incident"
+        ) {
+         const float clamped_mult = std::max(1.2f, multiplier);
+         const double clamped_rad = std::clamp(radius_m, 50.0, 5000.0);
+          TrafficIncident inc{lat, lon, clamped_rad, clamped_mult, label};
+         incidents.push_back(inc);
+           apply_incident_to_array(inc);
+         active = true;
+          ++version_;
     }
 
-    void clear_incidents() {
+     void clear_incidents() {
         incidents.clear();
         recompute_multipliers();
+        ++version_;
     }
 
     bool is_active() const noexcept {
         return active;
+    }
+
+    uint64_t version() const noexcept {
+        return version_;
     }
 
     const std::string& preset() const noexcept {

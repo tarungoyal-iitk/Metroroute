@@ -1,5 +1,6 @@
 #include "Directions.hpp"
 #include "ContractionHierarchy.hpp"
+#include "TrafficManager.hpp"
 #include "Graph.hpp"
 #include "KDTree.hpp"
 #include "Router.hpp"
@@ -441,6 +442,108 @@ void test_ch_binary_serialization(const Graph& graph) {
               << "  CH Archive mapped in " << archive.get_mmap_load_us() << " us ("
               << (static_cast<double>(archive.get_mapped_bytes()) / (1024.0 * 1024.0)) << " MB)\n";
 }
+void test_live_traffic_simulation(const Graph& graph, const KDTree& kdtree, Router& router) {
+    std::cout << "[9/9] Testing live traffic congestion profiles & dynamic incident rerouting...\n";
+
+    TrafficManager traffic(graph);
+    router.set_traffic_manager(&traffic);
+
+    auto [start_id, e1] = kdtree.find_nearest(26.9196, 75.7880); // Jaipur Junction
+    auto [end_id, e2] = kdtree.find_nearest(26.9239, 75.8267);   // Hawa Mahal
+    (void)e1;
+    (void)e2;
+
+    RouteResult clear_res = router.find_shortest_path_bidir_alt(
+        start_id, end_id, RoutingMode::FASTEST_TIME, true
+    );
+    CHECK(clear_res.found && std::abs(clear_res.traffic_delay_s) < 1e-6,
+          "Clear traffic must report zero traffic delay");
+
+    traffic.set_preset("evening_rush");
+    TrafficSummary sum = traffic.summary();
+    CHECK(sum.congested_edges > 100u && sum.avg_multiplier > 1.0,
+          "Evening rush must congest arterial corridors");
+
+    RouteResult rush_alt = router.find_shortest_path_bidir_alt(
+        start_id, end_id, RoutingMode::FASTEST_TIME, true
+    );
+    RouteResult rush_dij = router.find_shortest_path(
+        start_id, end_id, RoutingMode::FASTEST_TIME, true
+    );
+    CHECK(rush_alt.found && rush_dij.found, "Both Bidir ALT and Dijkstra must succeed in rush hour");
+    CHECK(std::abs(rush_alt.total_time_s - rush_dij.total_time_s) < 1e-3,
+          "Bidir ALT must remain exact under live traffic multipliers");
+    CHECK(rush_alt.total_time_s > clear_res.total_time_s,
+          "Rush hour travel time must exceed free-flow travel time");
+
+    traffic.set_preset("clear");
+    const size_t mid_idx = clear_res.path.size() / 2;
+    const Node& mid_node = graph.nodes[clear_res.path[mid_idx]];
+    traffic.add_incident(mid_node.lat, mid_node.lon, 400.0, 15.0f, "Test Roadblock");
+
+    RouteResult detour = router.find_route_by_algo(
+        start_id, end_id, RoutingMode::FASTEST_TIME, true, "ch"
+    );
+    CHECK(detour.found && detour.path != clear_res.path,
+          "Severe roadblock on primary path must trigger dynamic detour");
+
+    router.set_traffic_manager(nullptr);
+    std::cout << std::fixed << std::setprecision(2)
+              << "  Free-flow: " << (clear_res.total_time_s / 60.0) << " min | Evening Rush: "
+              << (rush_alt.total_time_s / 60.0) << " min | Congested edges: "
+              << sum.congested_edges << "\n";
+}
+
+void test_customizable_ch(const Graph& graph, const KDTree& kdtree, Router& router) {
+    std::cout << "[10/10] Testing Customizable Contraction Hierarchies (CCH) under live traffic...\n";
+
+    const CCHStats& stats = router.get_cch_stats();
+    CHECK(stats.total_arcs >= graph.edges.size() / 2 && stats.lower_triangles > 0,
+          "CCH must build chordal overlay and pre-index lower triangles");
+
+    TrafficManager traffic(graph);
+    router.set_traffic_manager(&traffic);
+
+    auto [start_id, e1] = kdtree.find_nearest(26.8922, 75.8154); // Birla Mandir
+    auto [end_id, e2] = kdtree.find_nearest(26.9855, 75.8513);   // Amer Fort
+    (void)e1;
+    (void)e2;
+
+    traffic.set_preset("evening_rush");
+    RouteResult cch_rush = router.find_shortest_path_cch(
+        start_id, end_id, RoutingMode::FASTEST_TIME, false
+    );
+    RouteResult dij_rush = router.find_shortest_path(
+        start_id, end_id, RoutingMode::FASTEST_TIME, false
+    );
+    CHECK(cch_rush.found && dij_rush.found, "Both CCH and Dijkstra must find rush-hour route");
+    CHECK(std::abs(cch_rush.total_time_s - dij_rush.total_time_s) < 1e-2,
+          "CCH rush-hour cost must match exact Dijkstra cost");
+    CHECK(cch_rush.nodes_explored < dij_rush.nodes_explored / 20,
+          "CCH must explore >20x fewer states than Dijkstra under live traffic");
+
+    const double customize_ms = router.get_cch_stats().last_customize_ms;
+    CHECK(customize_ms < 50.0, "CCH metric customization must complete in < 50 ms");
+
+    // Inject severe roadblock directly onto the rush-hour path and verify CCH adapts
+    const Node& mid = graph.nodes[cch_rush.path[cch_rush.path.size() / 2]];
+    traffic.add_incident(mid.lat, mid.lon, 450.0, 15.0f, "CCH Roadblock");
+
+    RouteResult cch_detour = router.find_route_by_algo(
+        start_id, end_id, RoutingMode::FASTEST_TIME, false, "ch"
+    );
+    RouteResult dij_detour = router.find_shortest_path(
+        start_id, end_id, RoutingMode::FASTEST_TIME, false
+    );
+    CHECK(cch_detour.found && std::abs(cch_detour.total_time_s - dij_detour.total_time_s) < 1e-2,
+          "CCH must match exact Dijkstra detour after live incident injection");
+
+    router.set_traffic_manager(nullptr);
+    std::cout << std::fixed << std::setprecision(2)
+              << "  CCH Customize: " << customize_ms << " ms | "
+              << "Explored: " << cch_rush.nodes_explored << " vs Dijkstra "
+              << dij_rush.nodes_explored << " nodes\n";
+}
 
 
 int main(int argc, char* argv[]) {
@@ -464,6 +567,8 @@ int main(int argc, char* argv[]) {
     test_multistop_tsp_optimizer(kdtree, router);
     test_contraction_hierarchy_construction(jaipur, router);
     test_ch_binary_serialization(jaipur);
+    test_live_traffic_simulation(jaipur, kdtree, router);
+    test_customizable_ch(jaipur, kdtree, router);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

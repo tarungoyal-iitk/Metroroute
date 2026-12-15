@@ -149,13 +149,15 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
         RouteResult ch_res = router.find_shortest_path_ch(u, v, RoutingMode::FASTEST_TIME, false);
         auto t13 = std::chrono::high_resolution_clock::now();
         RouteResult base_dij = router.find_shortest_path(u, v, RoutingMode::FASTEST_TIME, false);
+        RouteResult cch_res = router.find_shortest_path_cch(u, v, RoutingMode::FASTEST_TIME, false);
 
         if (std::abs(dij.total_time_s - bdij.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - astar.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - bastar.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - alt.total_time_s) > 1e-3 ||
             std::abs(dij.total_time_s - balt.total_time_s) > 1e-3 ||
-            std::abs(base_dij.total_time_s - ch_res.total_time_s) > 1e-2) {
+            std::abs(base_dij.total_time_s - ch_res.total_time_s) > 1e-2 ||
+            std::abs(base_dij.total_time_s - cch_res.total_time_s) > 1e-2) {
             ++mismatches;
         }
 
@@ -196,6 +198,12 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
               << " (+" << expansion_pct << "% graph expansion)\n"
               << "  Up / Down Edges: " << ch_st.up_edge_count << " / " << ch_st.down_edge_count << "\n"
               << "  Max Hierarchy  : Level " << ch_st.max_level << "\n";
+              
+    const CCHStats& cchs = router.get_cch_stats();
+    std::cout << "CCH Topology: " << cchs.topology_build_ms << " ms | "
+              << "Customize: " << cchs.last_customize_ms << " ms ("
+              << cchs.lower_triangles << " triangles, "
+              << cchs.shortcut_arcs << " shortcuts)\n";         
 }
 
 
@@ -398,6 +406,8 @@ void print_geojson_multistop(
               << "\"ch_mmap_us\":" << router.get_ch_mmap_us() << ","
               << "\"ch_from_mmap\":" << (active_ch.loaded_from_mmap ? "true" : "false") << ","
               << "\"ch_shortcuts\":" << active_ch.shortcut_edges << ","
+              << "\"cch_customize_ms\":" << router.get_cch_stats().last_customize_ms << ","
+              << "\"cch_triangles\":" << router.get_cch_stats().lower_triangles << ","
               << "\"routes\":[";
 
     for (size_t r = 0; r < routes.size(); ++r) {

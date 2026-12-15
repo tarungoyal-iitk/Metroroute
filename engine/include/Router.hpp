@@ -4,6 +4,7 @@
 #include "Graph.hpp"
 #include "ContractionHierarchy.hpp"
 #include "TrafficManager.hpp"
+#include "CustomizableCH.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -61,6 +62,9 @@ private:
     CHArchive ch_archive;
     ContractionHierarchy ch_time;
     ContractionHierarchy ch_dist;
+    mutable CustomizableCH cch;
+    mutable uint64_t customized_traffic_version = std::numeric_limits<uint64_t>::max();
+    mutable RoutingMode customized_mode = RoutingMode::FASTEST_TIME;
 
     static double haversine_meters(const Node& a, const Node& b) {
         constexpr double EARTH_RADIUS_M = 6371000.0;
@@ -697,15 +701,26 @@ private:
                 start_node, end_node, mode, use_turn_penalties, HeuristicType::NONE, edge_multiplier
             );
         }
+        if (algo == "cch") {
+            if (!edge_multiplier.empty()) {
+                return run_bidir_edge_search(
+                    start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, edge_multiplier
+                );
+            }
+            return find_shortest_path_cch(start_node, end_node, mode, use_turn_penalties);
+        }
         if (algo == "ch") {
-       const bool traffic_active = (traffic_mgr != nullptr && traffic_mgr->is_active());
-       if (!edge_multiplier.empty() || traffic_active) {
-           return run_bidir_edge_search(
-               start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, edge_multiplier
-           );
-       }
-       return find_shortest_path_ch(start_node, end_node, mode, use_turn_penalties);
-   }
+            if (!edge_multiplier.empty()) {
+                return run_bidir_edge_search(
+                    start_node, end_node, mode, use_turn_penalties, HeuristicType::ALT, edge_multiplier
+                );
+            }
+            const bool traffic_active = (traffic_mgr != nullptr && traffic_mgr->is_active());
+            if (traffic_active) {
+                return find_shortest_path_cch(start_node, end_node, mode, use_turn_penalties);
+            }
+            return find_shortest_path_ch(start_node, end_node, mode, use_turn_penalties);
+        }
         return run_edge_search(
             start_node, end_node, mode, use_turn_penalties, HeuristicType::HAVERSINE, edge_multiplier
         );
@@ -738,6 +753,15 @@ private:
          return static_cast<double>(edge.travel_time_s) * t_mult;
      }
      return static_cast<double>(edge.distance_m);
+ }
+
+ void ensure_cch_customized(RoutingMode mode) const {
+     const uint64_t cur_ver = (traffic_mgr != nullptr) ? traffic_mgr->version() : 0;
+     if (cur_ver != customized_traffic_version || mode != customized_mode) {
+         cch.customize(graph, traffic_mgr, mode == RoutingMode::FASTEST_TIME);
+         customized_traffic_version = cur_ver;
+         customized_mode = mode;
+     }
  }
 
 public:
@@ -778,6 +802,8 @@ public:
              CHArchive::save_to_binary(ch_cache_path, graph, ch_time, ch_dist);
          }
      }
+     cch.build_topology(graph);
+     ensure_cch_customized(RoutingMode::FASTEST_TIME);
  }
 
  double get_ch_mmap_us() const noexcept {
@@ -814,6 +840,42 @@ public:
            false, {}, {}, 0.0, 0.0, 0.0, 0.0,
            q.nodes_explored, std::move(q.explored_fwd), std::move(q.explored_bwd)
        };
+     }
+
+     return build_result_from_edges(
+         start_node,
+         std::move(q.unpacked_edges),
+         mode,
+         use_turn_penalties,
+         q.nodes_explored,
+         std::move(q.explored_fwd),
+         std::move(q.explored_bwd)
+     );
+ }
+ const CCHStats& get_cch_stats() const noexcept {
+     return cch.stats();
+ }
+
+ RouteResult find_shortest_path_cch(
+     uint32_t start_node,
+     uint32_t end_node,
+     RoutingMode mode = RoutingMode::FASTEST_TIME,
+     bool use_turn_penalties = true
+ ) const {
+     if (start_node >= graph.nodes.size() || end_node >= graph.nodes.size()) {
+         return {};
+     }
+     if (start_node == end_node) {
+         return {true, {start_node}, {}, 0.0, 0.0, 0.0, 0.0, 1, {start_node}, {}};
+     }
+
+     ensure_cch_customized(mode);
+     CCHQueryResult q = cch.query(start_node, end_node, true);
+     if (!q.found) {
+         return {
+             false, {}, {}, 0.0, 0.0, 0.0, 0.0,
+             q.nodes_explored, std::move(q.explored_fwd), std::move(q.explored_bwd)
+         };
      }
 
      return build_result_from_edges(
