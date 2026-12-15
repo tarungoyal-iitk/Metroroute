@@ -27,6 +27,17 @@ class RouterDaemon:
             bufsize=1,
         )
 
+    def send_command(self, line: str) -> str:
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+            resp = self.proc.stdout.readline()
+            if not resp:
+                raise RuntimeError("Router daemon returned empty response")
+            return resp.strip()
+
     def query(self, waypoints, algo, mode, turns, optimize):
         wp_str = " ".join(f"{lat} {lon}" for lat, lon in waypoints)
         line = f"ROUTE {algo} {mode} {turns} {optimize} {len(waypoints)} {wp_str}\n"
@@ -48,12 +59,47 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=WEB_DIR, **kwargs)
 
+    def _send_json(self, status_code, payload_str):
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload_str.encode("utf-8"))
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/route":
             self.handle_route_api(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/traffic":
+            self.handle_traffic_api(parse_qs(parsed.query))
+            return
         super().do_GET()
+
+    def handle_traffic_api(self, params):
+        try:
+            action = params.get("action", ["overlay"])[0]
+            if action == "overlay":
+                payload = daemon.send_command("TRAFFIC_OVERLAY")
+            elif action == "preset":
+                preset = str(params.get("preset", ["clear"])[0]).split()[0]
+                payload = daemon.send_command(f"TRAFFIC_SET {preset}")
+            elif action == "incident":
+                lat = float(params["lat"][0])
+                lon = float(params["lon"][0])
+                radius_m = float(params.get("radius_m", ["450"])[0])
+                mult = float(params.get("multiplier", ["6.0"])[0])
+                payload = daemon.send_command(
+                    f"TRAFFIC_INCIDENT {lat:.6f} {lon:.6f} {radius_m:.1f} {mult:.2f}"
+                )
+            elif action == "clear_incidents":
+                payload = daemon.send_command("TRAFFIC_CLEAR_INCIDENTS")
+            else:
+                self._send_json(400, json.dumps({"error": f"Unknown traffic action: {action}"}))
+                return
+
+            self._send_json(200, payload)
+        except Exception as exc:
+            self._send_json(400, json.dumps({"error": str(exc)}))
 
     def handle_route_api(self, params):
         try:
@@ -74,28 +120,21 @@ class MetroRouteHandler(SimpleHTTPRequestHandler):
             if len(waypoints) < 2:
                 raise ValueError("At least 2 waypoints are required")
 
-            algo = params.get("algo", ["astar"])[0]
+            algo = params.get("algo", ["ch"])[0]
             mode = params.get("mode", ["time"])[0]
             turns = 1 if params.get("turns", ["1"])[0] == "1" else 0
             optimize = 1 if params.get("optimize", ["0"])[0] == "1" else 0
 
-            if algo not in ("astar", "bidir_astar", "alt", "bidir_alt", "dijkstra", "bidir_dijkstra"):
-             algo = "ch"
+            if algo not in ("ch", "astar", "bidir_astar", "alt", "bidir_alt", "dijkstra", "bidir_dijkstra"):
+                algo = "ch"
             if mode not in ("time", "distance"):
                 mode = "time"
 
             payload = daemon.query(waypoints, algo, mode, turns, optimize)
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(payload.encode("utf-8"))
+            self._send_json(200, payload)
 
         except Exception as exc:
-            self.send_response(400)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": str(exc)}).encode("utf-8"))
+            self._send_json(400, json.dumps({"error": str(exc)}))
 
 
 if __name__ == "__main__":

@@ -227,6 +227,25 @@
       <span>Show Explored Search Space</span>
     </label>
 
+    <div style="margin-top:10px; padding-top:10px; border-top:1px solid #374151;">
+      <div class="row">
+        <select id="trafficPreset">
+          <option value="clear">Traffic: Clear / Free-Flow (1.0x)</option>
+          <option value="morning_rush">Traffic: Morning Rush (09:00 AM)</option>
+          <option value="evening_rush">Traffic: Evening Rush (06:30 PM)</option>
+          <option value="monsoon">Traffic: Monsoon Waterlogging</option>
+        </select>
+      </div>
+      <div class="row">
+        <button type="button" class="secondary" id="btnAddIncident" style="flex:1;">+ Drop Road Incident</button>
+        <button type="button" class="secondary" id="btnClearIncidents">Clear</button>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="showTraffic" checked />
+        <span>Show Live Traffic Overlay</span>
+      </label>
+    </div>
+
     <div class="route-options" id="routeOptions"></div>
 
     <div class="stats">
@@ -273,6 +292,8 @@
     let altRoutesLayer = null;
     let markersLayer = null;
     let exploredLayer = null;
+    let trafficLayer = null;
+    let placingIncident = false;
     let lastGeoJson = null;
     let selectedRouteIndex = 0;
 
@@ -387,9 +408,17 @@
 
       document.getElementById("statDist").textContent = `${(activeRoute.distance_m / 1000).toFixed(2)} km`;
       document.getElementById("statTime").textContent = `${(activeRoute.time_s / 60).toFixed(1)} min`;
-      document.getElementById("statTurnDelay").textContent = activeRoute.turn_penalty_s > 0
-        ? `incl. ${Math.round(activeRoute.turn_penalty_s)}s turn delay`
-        : "no turn penalties";
+      const turnSec = Math.round(activeRoute.turn_penalty_s || 0);
+      const trafficSec = Math.round(p.traffic_delay_s || 0);
+      if (trafficSec > 0 && turnSec > 0) {
+        document.getElementById("statTurnDelay").textContent = `+${trafficSec}s traffic · +${turnSec}s turns`;
+      } else if (trafficSec > 0) {
+        document.getElementById("statTurnDelay").textContent = `incl. +${trafficSec}s traffic delay`;
+      } else if (turnSec > 0) {
+        document.getElementById("statTurnDelay").textContent = `incl. ${turnSec}s turn delay`;
+      } else {
+        document.getElementById("statTurnDelay").textContent = "free-flow · no turn penalties";
+      }
       document.getElementById("statNodes").textContent = `${p.nodes_explored} / ${p.total_nodes}`;
       document.getElementById("statLatency").textContent = `${p.latency_us.toFixed(0)} us`;
 
@@ -475,7 +504,7 @@
         f => f.properties.role === "route" && f.properties.route_index === selectedRouteIndex
       );
       routeLayer = L.geoJSON(primaryFeatures, {
-        style: () => ({ color: algo === "astar" ? "#3b82f6" : "#f59e0b", weight: 5, opacity: 0.95 })
+        style: () => ({ color: "#3b82f6", weight: 5, opacity: 0.95 })
       }).addTo(map);
 
       const wpFeatures = lastGeoJson.features.filter(f => f.properties.role === "waypoint");
@@ -490,8 +519,36 @@
             iconSize: [24, 24],
             iconAnchor: [12, 12]
           });
+    
           return L.marker(latlng, { icon });
         }
+      }).addTo(map);
+    }
+    
+    async function refreshTrafficOverlay() {
+      if (trafficLayer) {
+        map.removeLayer(trafficLayer);
+        trafficLayer = null;
+      }
+      if (!document.getElementById("showTraffic").checked) return;
+
+      const res = await fetch("/api/traffic?action=overlay");
+      const geo = await res.json();
+      const colorMap = { moderate: "#f59e0b", heavy: "#f97316", severe: "#ef4444" };
+
+      trafficLayer = L.geoJSON(geo, {
+        style: (f) => ({
+          color: colorMap[f.properties.severity] || "#f59e0b",
+          weight: f.properties.severity === "severe" ? 4.5 : 3,
+          opacity: 0.72
+        }),
+        pointToLayer: (f, latlng) => L.circleMarker(latlng, {
+          radius: 7,
+          fillColor: "#dc2626",
+          color: "#ffffff",
+          weight: 2,
+          fillOpacity: 0.95
+        }).bindTooltip(`${f.properties.label} (${f.properties.multiplier}x delay)`)
       }).addTo(map);
     }
 
@@ -532,7 +589,20 @@
       }
     }
 
-    map.on("click", (e) => {
+    map.on("click", async (e) => {
+      if (placingIncident) {
+        placingIncident = false;
+        document.getElementById("btnAddIncident").textContent = "+ Drop Road Incident";
+        document.getElementById("statusHint").textContent = "Incident placed — recomputing route...";
+        await fetch(
+          `/api/traffic?action=incident&lat=${e.latlng.lat}&lon=${e.latlng.lng}&radius_m=450&multiplier=6.0`
+        );
+        await refreshTrafficOverlay();
+        await fetchRoute(false);
+        document.getElementById("statusHint").textContent = "Click anywhere on the Jaipur map to add another stop (up to 10 stops).";
+        return;
+      }
+
       if (waypoints.length >= 10) {
         document.getElementById("statusHint").textContent = "Maximum of 10 stops reached. Remove a stop or Clear Stops.";
         return;
@@ -545,6 +615,29 @@
         renderLayers();
         document.getElementById("statusHint").textContent = "Stop 1 set. Click anywhere on the map to add Stop 2.";
       }
+    });
+
+    document.getElementById("trafficPreset").addEventListener("change", async (e) => {
+      await fetch(`/api/traffic?action=preset&preset=${encodeURIComponent(e.target.value)}`);
+      await refreshTrafficOverlay();
+      fetchRoute(false);
+    });
+
+    document.getElementById("showTraffic").addEventListener("change", refreshTrafficOverlay);
+
+    document.getElementById("btnAddIncident").addEventListener("click", () => {
+      placingIncident = !placingIncident;
+      document.getElementById("btnAddIncident").textContent =
+        placingIncident ? "Click Map to Place..." : "+ Drop Road Incident";
+      document.getElementById("statusHint").textContent = placingIncident
+        ? "Click directly on any road segment to inject a 6.0x traffic incident."
+        : "Click anywhere on the Jaipur map to add another stop (up to 10 stops).";
+    });
+
+    document.getElementById("btnClearIncidents").addEventListener("click", async () => {
+      await fetch("/api/traffic?action=clear_incidents");
+      await refreshTrafficOverlay();
+      fetchRoute(false);
     });
 
     document.getElementById("preset").addEventListener("change", (e) => {
@@ -576,6 +669,7 @@
 
     renderWaypointsBox();
     fetchRoute(true);
+    refreshTrafficOverlay();
   </script>
 </body>
 </html>

@@ -2,6 +2,7 @@
 #include "Graph.hpp"
 #include "KDTree.hpp"
 #include "ContractionHierarchy.hpp"
+#include "TrafficManager.hpp"
 #include "Router.hpp"
 #include <chrono>
 #include <cmath>
@@ -242,6 +243,7 @@ void print_geojson_multistop(
     const Graph& graph,
     const KDTree& kdtree,
     const Router& router,
+    const TrafficManager& traffic,
     const std::vector<Node>& waypoints,
     const std::string& algo,
     const std::string& mode_str,
@@ -316,6 +318,7 @@ void print_geojson_multistop(
             combined.total_time_s += leg_res.total_time_s;
             combined.total_turn_penalty_s += leg_res.total_turn_penalty_s;
             combined.nodes_explored += leg_res.nodes_explored;
+            combined.traffic_delay_s += leg_res.traffic_delay_s;
             combined_explored_fwd.insert(
                 combined_explored_fwd.end(),
                 leg_res.explored_nodes.begin(),
@@ -413,6 +416,9 @@ void print_geojson_multistop(
                   << "\"distance_m\":" << std::setprecision(2) << routes[r].total_distance_m << ","
                   << "\"time_s\":" << routes[r].total_time_s << ","
                   << "\"turn_penalty_s\":" << routes[r].total_turn_penalty_s << ","
+                  << "\"traffic_delay_s\":" << (found ? routes[0].traffic_delay_s : 0.0) << ","
+                  << "\"traffic_preset\":\"" << json_escape(traffic.preset()) << "\","
+                  << "\"active_incidents\":" << traffic.active_incidents().size() << ","
                   << "\"nodes_explored\":" << routes[r].nodes_explored << ","
                   << "\"directions\":[";
 
@@ -524,6 +530,8 @@ int main(int argc, char* argv[]) {
 
     const std::string ch_cache_path = graph_path + ".ch";
     Router router(jaipur, ch_cache_path, rebuild_ch);
+    TrafficManager traffic(jaipur);
+    router.set_traffic_manager(&traffic);
 
     if (serve_mode) {
         std::string cmd;
@@ -542,10 +550,43 @@ int main(int argc, char* argv[]) {
                     std::cin >> waypoints[i].lat >> waypoints[i].lon;
                 }
                 print_geojson_multistop(
-                    jaipur, kdtree, router,
+                    jaipur, kdtree, router,traffic,
                     waypoints, algo, mode,
                     turns_flag != 0, optimize_flag != 0
                 );
+            }else if (cmd == "TRAFFIC_SET") {
+                std::string preset;
+                if (!(std::cin >> preset)) {
+                    break;
+                }
+                traffic.set_preset(preset);
+                TrafficSummary s = traffic.summary();
+                std::cout << std::fixed << std::setprecision(3)
+                         << "{\"ok\":true,\"preset\":\"" << json_escape(s.preset) << "\","
+                         << "\"congested_edges\":" << s.congested_edges << ","
+                         << "\"severe_edges\":" << s.severe_edges << ","
+                         << "\"incident_count\":" << s.incident_count << ","
+                         << "\"avg_multiplier\":" << s.avg_multiplier << "}" << std::endl;
+            } else if (cmd == "TRAFFIC_INCIDENT") {
+                double lat = 0.0, lon = 0.0, radius_m = 450.0;
+                float mult = 4.5f;
+                 if (!(std::cin >> lat >> lon >> radius_m >> mult)) {
+               break;
+                }
+                traffic.add_incident(lat, lon, radius_m, mult, "Road Incident");
+                TrafficSummary s = traffic.summary();
+                std::cout << "{\"ok\":true,\"preset\":\"" << json_escape(s.preset) << "\","
+                         << "\"congested_edges\":" << s.congested_edges << ","
+                         << "\"incident_count\":" << s.incident_count << "}" << std::endl;
+            } else if (cmd == "TRAFFIC_CLEAR_INCIDENTS") {
+                traffic.clear_incidents();
+                TrafficSummary s = traffic.summary();
+                std::cout << "{\"ok\":true,\"preset\":\"" << json_escape(s.preset) << "\","
+                          << "\"congested_edges\":" << s.congested_edges << ","
+                          << "\"incident_count\":" << s.incident_count << "}" << std::endl;
+            } else if (cmd == "TRAFFIC_OVERLAY") {
+                traffic.write_overlay_geojson(std::cout);
+                std::cout << std::endl;
             }
         }
         return 0;
@@ -561,8 +602,9 @@ int main(int argc, char* argv[]) {
         bool use_turns = (positional.size() == 7) ? (std::stoi(positional[6]) != 0) : true;
 
         print_geojson_multistop(
-            jaipur, kdtree, router,
-            waypoints, algo, mode, use_turns, false
+           jaipur, kdtree, router, traffic,
+           waypoints, algo, mode,
+           use_turns, false
         );
         return 0;
     }
