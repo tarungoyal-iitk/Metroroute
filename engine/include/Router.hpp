@@ -802,8 +802,24 @@ public:
              CHArchive::save_to_binary(ch_cache_path, graph, ch_time, ch_dist);
          }
      }
-     cch.build_topology(graph);
-     ensure_cch_customized(RoutingMode::FASTEST_TIME);
+     bool cch_loaded = false;
+        std::string cch_cache_path;
+        if (!ch_cache_path.empty()) {
+            cch_cache_path = (ch_cache_path.size() >= 3 &&
+                              ch_cache_path.substr(ch_cache_path.size() - 3) == ".ch")
+                ? ch_cache_path.substr(0, ch_cache_path.size() - 3) + ".cch"
+                : ch_cache_path + ".cch";
+            if (!force_rebuild_ch) {
+                cch_loaded = cch.load_topology_mmap(cch_cache_path, graph);
+            }
+        }
+        if (!cch_loaded) {
+            cch.build_topology(graph);
+            if (!cch_cache_path.empty()) {
+                cch.save_topology_binary(cch_cache_path);
+            }
+        }
+        ensure_cch_customized(RoutingMode::FASTEST_TIME);
  }
 
  double get_ch_mmap_us() const noexcept {

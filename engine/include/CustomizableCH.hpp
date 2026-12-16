@@ -6,37 +6,93 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <queue>
+#include <span>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
 struct CCHStats {
     double topology_build_ms = 0.0;
+    double topology_mmap_us = 0.0;
     double last_customize_ms = 0.0;
     size_t total_arcs = 0;
     size_t shortcut_arcs = 0;
     size_t lower_triangles = 0;
+    size_t archive_bytes = 0;
     uint32_t max_up_degree = 0;
-};
-
-struct CCHQueryResult {
-    bool found = false;
-    uint32_t nodes_explored = 0;
-    std::vector<uint32_t> explored_fwd;
-    std::vector<uint32_t> explored_bwd;
-    std::vector<uint32_t> unpacked_edges;
+    bool loaded_from_mmap = false;
 };
 
 class CustomizableCH {
-private:
-    static constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
-
+public:
     struct LowerTriangle {
         uint32_t x;
         uint32_t arc_xa;
         uint32_t arc_xb;
         uint32_t arc_ab;
+    };
+
+private:
+    static constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
+    static constexpr char MAGIC[8] = {'C', 'C', 'H', 'T', 'O', 'P', 'O', '1'};
+
+    struct BinaryHeader {
+        char magic[8];
+        uint64_t num_nodes;
+        uint64_t num_edges;
+        uint64_t num_arcs;
+        uint64_t shortcut_arcs;
+        uint64_t max_up_degree;
+        uint64_t num_up_orig;
+        uint64_t num_down_orig;
+        uint64_t num_triangles;
+        uint64_t graph_checksum;
+    };
+
+    struct MappedRegion {
+        void* addr = nullptr;
+        size_t length = 0;
+
+        MappedRegion() = default;
+        MappedRegion(const MappedRegion&) = delete;
+        MappedRegion& operator=(const MappedRegion&) = delete;
+
+        MappedRegion(MappedRegion&& other) noexcept
+            : addr(other.addr), length(other.length) {
+            other.addr = nullptr;
+            other.length = 0;
+        }
+
+        MappedRegion& operator=(MappedRegion&& other) noexcept {
+            if (this != &other) {
+                reset();
+                addr = other.addr;
+                length = other.length;
+                other.addr = nullptr;
+                other.length = 0;
+            }
+            return *this;
+        }
+
+        void reset() noexcept {
+            if (addr != nullptr && length > 0) {
+                ::munmap(addr, length);
+            }
+            addr = nullptr;
+            length = 0;
+        }
+
+        ~MappedRegion() {
+            reset();
+        }
     };
 
     struct QueryScratch {
@@ -79,25 +135,36 @@ private:
     };
 
     uint32_t num_nodes = 0;
+    uint32_t num_edges_cached = 0;
     uint32_t num_arcs = 0;
+    uint64_t cached_checksum = 0;
 
-    std::vector<uint32_t> rank;
-    std::vector<uint32_t> order;
+    // Owned storage (used when topology is built in RAM)
+    std::vector<uint32_t> rank_vec;
+    std::vector<uint32_t> up_offsets_vec;
+    std::vector<uint32_t> arc_from_vec;
+    std::vector<uint32_t> arc_to_vec;
+    std::vector<uint32_t> up_orig_offsets_vec;
+    std::vector<uint32_t> up_orig_edges_vec;
+    std::vector<uint32_t> down_orig_offsets_vec;
+    std::vector<uint32_t> down_orig_edges_vec;
+    std::vector<LowerTriangle> triangles_vec;
 
-    std::vector<uint32_t> up_offsets;
-    std::vector<uint32_t> arc_from;
-    std::vector<uint32_t> arc_to;
+    // Zero-copy mmap backing (used when loaded from .cch archive)
+    MappedRegion mapped;
 
-    std::vector<uint32_t> down_offsets;
-    std::vector<uint32_t> down_arcs;
+    // Unified read-only views pointing to either RAM vectors or mmap pages
+    std::span<const uint32_t> rank;
+    std::span<const uint32_t> up_offsets;
+    std::span<const uint32_t> arc_from;
+    std::span<const uint32_t> arc_to;
+    std::span<const uint32_t> up_orig_offsets;
+    std::span<const uint32_t> up_orig_edges;
+    std::span<const uint32_t> down_orig_offsets;
+    std::span<const uint32_t> down_orig_edges;
+    std::span<const LowerTriangle> triangles;
 
-    std::vector<uint32_t> up_orig_offsets;
-    std::vector<uint32_t> up_orig_edges;
-    std::vector<uint32_t> down_orig_offsets;
-    std::vector<uint32_t> down_orig_edges;
-
-    std::vector<LowerTriangle> triangles;
-
+    // Metric-dependent weights (updated in ~30 ms on traffic changes)
     std::vector<float> up_w;
     std::vector<float> down_w;
     std::vector<uint32_t> up_mid;
@@ -106,6 +173,60 @@ private:
     std::vector<uint32_t> down_orig_best;
 
     CCHStats stats_;
+
+    static constexpr size_t align8(size_t bytes) noexcept {
+        return (bytes + 7u) & ~size_t{7u};
+    }
+
+    static uint64_t compute_graph_checksum(const Graph& graph) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(graph.nodes.size());
+        mix(graph.edges.size());
+        if (!graph.edges.empty()) {
+            mix(graph.edges.front().target);
+            mix(graph.edges.back().target);
+            mix(graph.edge_sources.front());
+            mix(graph.edge_sources.back());
+        }
+        return h;
+    }
+
+    void clear_owned_vectors() {
+        rank_vec.clear();
+        rank_vec.shrink_to_fit();
+        up_offsets_vec.clear();
+        up_offsets_vec.shrink_to_fit();
+        arc_from_vec.clear();
+        arc_from_vec.shrink_to_fit();
+        arc_to_vec.clear();
+        arc_to_vec.shrink_to_fit();
+        up_orig_offsets_vec.clear();
+        up_orig_offsets_vec.shrink_to_fit();
+        up_orig_edges_vec.clear();
+        up_orig_edges_vec.shrink_to_fit();
+        down_orig_offsets_vec.clear();
+        down_orig_offsets_vec.shrink_to_fit();
+        down_orig_edges_vec.clear();
+        down_orig_edges_vec.shrink_to_fit();
+        triangles_vec.clear();
+        triangles_vec.shrink_to_fit();
+    }
+
+    void bind_owned_views() noexcept {
+        rank = rank_vec;
+        up_offsets = up_offsets_vec;
+        arc_from = arc_from_vec;
+        arc_to = arc_to_vec;
+        up_orig_offsets = up_orig_offsets_vec;
+        up_orig_edges = up_orig_edges_vec;
+        down_orig_offsets = down_orig_offsets_vec;
+        down_orig_edges = down_orig_edges_vec;
+        triangles = triangles_vec;
+    }
 
     uint32_t find_arc(uint32_t u, uint32_t v) const noexcept {
         const uint32_t begin = up_offsets[u];
@@ -165,11 +286,27 @@ private:
     }
 
 public:
+    struct CCHQueryResult {
+        bool found = false;
+        uint32_t nodes_explored = 0;
+        std::vector<uint32_t> explored_fwd;
+        std::vector<uint32_t> explored_bwd;
+        std::vector<uint32_t> unpacked_edges;
+    };
+
+    CustomizableCH() = default;
+    CustomizableCH(const CustomizableCH&) = delete;
+    CustomizableCH& operator=(const CustomizableCH&) = delete;
+
     void build_topology(const Graph& graph) {
         const auto t0 = std::chrono::high_resolution_clock::now();
 
+        mapped.reset();
+        clear_owned_vectors();
+
         num_nodes = static_cast<uint32_t>(graph.nodes.size());
-        const uint32_t m = static_cast<uint32_t>(graph.edges.size());
+        num_edges_cached = static_cast<uint32_t>(graph.edges.size());
+        cached_checksum = compute_graph_checksum(graph);
         stats_ = CCHStats{};
 
         if (num_nodes == 0) {
@@ -191,8 +328,8 @@ public:
             adj[u].erase(std::unique(adj[u].begin(), adj[u].end()), adj[u].end());
         }
 
-        rank.assign(num_nodes, NONE);
-        order.resize(num_nodes);
+        rank_vec.assign(num_nodes, NONE);
+        std::vector<uint32_t> order(num_nodes);
         std::vector<uint32_t> contracted_nb(num_nodes, 0);
         std::vector<std::vector<uint32_t>> up_adj(num_nodes);
 
@@ -209,7 +346,7 @@ public:
             auto [prio, x] = pq.top();
             pq.pop();
 
-            if (rank[x] != NONE) {
+            if (rank_vec[x] != NONE) {
                 continue;
             }
             const uint32_t cur_prio = static_cast<uint32_t>(adj[x].size()) + contracted_nb[x];
@@ -218,7 +355,7 @@ public:
                 continue;
             }
 
-            rank[x] = step;
+            rank_vec[x] = step;
             order[step] = x;
             ++step;
 
@@ -274,54 +411,44 @@ public:
             up_adj[x] = std::move(neighbors);
         }
 
-        up_offsets.assign(num_nodes + 1, 0);
+        up_offsets_vec.assign(num_nodes + 1, 0);
         for (uint32_t u = 0; u < num_nodes; ++u) {
             const uint32_t deg = static_cast<uint32_t>(up_adj[u].size());
-            up_offsets[u + 1] = up_offsets[u] + deg;
+            up_offsets_vec[u + 1] = up_offsets_vec[u] + deg;
             stats_.max_up_degree = std::max(stats_.max_up_degree, deg);
         }
 
-        num_arcs = up_offsets[num_nodes];
-        arc_from.resize(num_arcs);
-        arc_to.resize(num_arcs);
+        num_arcs = up_offsets_vec[num_nodes];
+        arc_from_vec.resize(num_arcs);
+        arc_to_vec.resize(num_arcs);
 
         for (uint32_t u = 0; u < num_nodes; ++u) {
-            uint32_t pos = up_offsets[u];
+            uint32_t pos = up_offsets_vec[u];
             for (uint32_t v : up_adj[u]) {
-                arc_from[pos] = u;
-                arc_to[pos] = v;
+                arc_from_vec[pos] = u;
+                arc_to_vec[pos] = v;
                 ++pos;
             }
             up_adj[u].clear();
             up_adj[u].shrink_to_fit();
         }
 
-        down_offsets.assign(num_nodes + 1, 0);
-        for (uint32_t arc = 0; arc < num_arcs; ++arc) {
-            ++down_offsets[arc_to[arc] + 1];
-        }
-        for (uint32_t u = 0; u < num_nodes; ++u) {
-            down_offsets[u + 1] += down_offsets[u];
-        }
-        down_arcs.resize(num_arcs);
-        std::vector<uint32_t> down_cursor(down_offsets.begin(), down_offsets.begin() + num_nodes);
-        for (uint32_t arc = 0; arc < num_arcs; ++arc) {
-            const uint32_t v = arc_to[arc];
-            down_arcs[down_cursor[v]++] = arc;
-        }
+        // Bind early so find_arc() works during edge mapping and triangle enumeration
+        up_offsets = up_offsets_vec;
+        arc_to = arc_to_vec;
 
         std::vector<std::pair<uint32_t, uint32_t>> up_pairs;
         std::vector<std::pair<uint32_t, uint32_t>> down_pairs;
-        up_pairs.reserve(m);
-        down_pairs.reserve(m);
+        up_pairs.reserve(num_edges_cached);
+        down_pairs.reserve(num_edges_cached);
 
-        for (uint32_t e = 0; e < m; ++e) {
+        for (uint32_t e = 0; e < num_edges_cached; ++e) {
             const uint32_t u = graph.edge_sources[e];
             const uint32_t v = graph.edges[e].target;
             if (u == v) {
                 continue;
             }
-            if (rank[u] < rank[v]) {
+            if (rank_vec[u] < rank_vec[v]) {
                 const uint32_t arc = find_arc(u, v);
                 if (arc != NONE) {
                     up_pairs.push_back({arc, e});
@@ -337,65 +464,213 @@ public:
         std::sort(up_pairs.begin(), up_pairs.end());
         std::sort(down_pairs.begin(), down_pairs.end());
 
-        up_orig_offsets.assign(num_arcs + 1, 0);
-        up_orig_edges.resize(up_pairs.size());
+        up_orig_offsets_vec.assign(num_arcs + 1, 0);
+        up_orig_edges_vec.resize(up_pairs.size());
         for (size_t i = 0; i < up_pairs.size(); ++i) {
-            ++up_orig_offsets[up_pairs[i].first + 1];
-            up_orig_edges[i] = up_pairs[i].second;
+            ++up_orig_offsets_vec[up_pairs[i].first + 1];
+            up_orig_edges_vec[i] = up_pairs[i].second;
         }
         for (uint32_t arc = 0; arc < num_arcs; ++arc) {
-            up_orig_offsets[arc + 1] += up_orig_offsets[arc];
+            up_orig_offsets_vec[arc + 1] += up_orig_offsets_vec[arc];
         }
 
-        down_orig_offsets.assign(num_arcs + 1, 0);
-        down_orig_edges.resize(down_pairs.size());
+        down_orig_offsets_vec.assign(num_arcs + 1, 0);
+        down_orig_edges_vec.resize(down_pairs.size());
         for (size_t i = 0; i < down_pairs.size(); ++i) {
-            ++down_orig_offsets[down_pairs[i].first + 1];
-            down_orig_edges[i] = down_pairs[i].second;
+            ++down_orig_offsets_vec[down_pairs[i].first + 1];
+            down_orig_edges_vec[i] = down_pairs[i].second;
         }
         for (uint32_t arc = 0; arc < num_arcs; ++arc) {
-            down_orig_offsets[arc + 1] += down_orig_offsets[arc];
+            down_orig_offsets_vec[arc + 1] += down_orig_offsets_vec[arc];
         }
 
         size_t shortcuts = 0;
         for (uint32_t arc = 0; arc < num_arcs; ++arc) {
-            const bool has_up = (up_orig_offsets[arc] < up_orig_offsets[arc + 1]);
-            const bool has_down = (down_orig_offsets[arc] < down_orig_offsets[arc + 1]);
+            const bool has_up = (up_orig_offsets_vec[arc] < up_orig_offsets_vec[arc + 1]);
+            const bool has_down = (down_orig_offsets_vec[arc] < down_orig_offsets_vec[arc + 1]);
             if (!has_up && !has_down) {
                 ++shortcuts;
             }
         }
 
-        triangles.clear();
+        triangles_vec.clear();
         for (uint32_t s = 0; s < num_nodes; ++s) {
             const uint32_t x = order[s];
-            const uint32_t begin = up_offsets[x];
-            const uint32_t end = up_offsets[x + 1];
+            const uint32_t begin = up_offsets_vec[x];
+            const uint32_t end = up_offsets_vec[x + 1];
 
             for (uint32_t i = begin; i < end; ++i) {
-                const uint32_t a = arc_to[i];
+                const uint32_t a = arc_to_vec[i];
                 for (uint32_t j = i + 1; j < end; ++j) {
-                    const uint32_t b = arc_to[j];
-                    if (rank[a] < rank[b]) {
+                    const uint32_t b = arc_to_vec[j];
+                    if (rank_vec[a] < rank_vec[b]) {
                         const uint32_t arc_ab = find_arc(a, b);
                         if (arc_ab != NONE) {
-                            triangles.push_back({x, i, j, arc_ab});
+                            triangles_vec.push_back({x, i, j, arc_ab});
                         }
                     } else {
                         const uint32_t arc_ba = find_arc(b, a);
                         if (arc_ba != NONE) {
-                            triangles.push_back({x, j, i, arc_ba});
+                            triangles_vec.push_back({x, j, i, arc_ba});
                         }
                     }
                 }
             }
         }
 
+        bind_owned_views();
+
         const auto t1 = std::chrono::high_resolution_clock::now();
         stats_.topology_build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         stats_.total_arcs = num_arcs;
         stats_.shortcut_arcs = shortcuts;
         stats_.lower_triangles = triangles.size();
+        stats_.loaded_from_mmap = false;
+    }
+
+    bool save_topology_binary(const std::string& path) const {
+        if (num_nodes == 0 || up_offsets.empty()) {
+            return false;
+        }
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            return false;
+        }
+
+        BinaryHeader hdr{};
+        std::memcpy(hdr.magic, MAGIC, sizeof(MAGIC));
+        hdr.num_nodes = num_nodes;
+        hdr.num_edges = num_edges_cached;
+        hdr.num_arcs = num_arcs;
+        hdr.shortcut_arcs = stats_.shortcut_arcs;
+        hdr.max_up_degree = stats_.max_up_degree;
+        hdr.num_up_orig = up_orig_edges.size();
+        hdr.num_down_orig = down_orig_edges.size();
+        hdr.num_triangles = triangles.size();
+        hdr.graph_checksum = cached_checksum;
+
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+        const uint64_t zero_pad = 0;
+        auto write_padded = [&](const void* ptr, size_t byte_len) {
+            if (byte_len > 0) {
+                ofs.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(byte_len));
+            }
+            const size_t pad = align8(byte_len) - byte_len;
+            if (pad > 0) {
+                ofs.write(reinterpret_cast<const char*>(&zero_pad), static_cast<std::streamsize>(pad));
+            }
+        };
+
+        write_padded(rank.data(), rank.size_bytes());
+        write_padded(up_offsets.data(), up_offsets.size_bytes());
+        write_padded(arc_from.data(), arc_from.size_bytes());
+        write_padded(arc_to.data(), arc_to.size_bytes());
+        write_padded(up_orig_offsets.data(), up_orig_offsets.size_bytes());
+        write_padded(up_orig_edges.data(), up_orig_edges.size_bytes());
+        write_padded(down_orig_offsets.data(), down_orig_offsets.size_bytes());
+        write_padded(down_orig_edges.data(), down_orig_edges.size_bytes());
+        write_padded(triangles.data(), triangles.size_bytes());
+
+        ofs.flush();
+        return ofs.good();
+    }
+
+    bool load_topology_mmap(const std::string& path, const Graph& graph) {
+        const auto t0 = std::chrono::high_resolution_clock::now();
+
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(BinaryHeader))) {
+            ::close(fd);
+            return false;
+        }
+
+        const size_t file_size = static_cast<size_t>(st.st_size);
+        void* addr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (addr == MAP_FAILED) {
+            return false;
+        }
+
+        ::madvise(addr, file_size, MADV_WILLNEED);
+
+        BinaryHeader hdr{};
+        std::memcpy(&hdr, addr, sizeof(BinaryHeader));
+
+        const uint64_t expected_checksum = compute_graph_checksum(graph);
+        if (std::memcmp(hdr.magic, MAGIC, sizeof(MAGIC)) != 0 ||
+            hdr.num_nodes != graph.nodes.size() ||
+            hdr.num_edges != graph.edges.size() ||
+            hdr.graph_checksum != expected_checksum) {
+            ::munmap(addr, file_size);
+            return false;
+        }
+
+        const size_t b_rank = align8(static_cast<size_t>(hdr.num_nodes) * sizeof(uint32_t));
+        const size_t b_up_off = align8(static_cast<size_t>(hdr.num_nodes + 1) * sizeof(uint32_t));
+        const size_t b_arc_from = align8(static_cast<size_t>(hdr.num_arcs) * sizeof(uint32_t));
+        const size_t b_arc_to = align8(static_cast<size_t>(hdr.num_arcs) * sizeof(uint32_t));
+        const size_t b_up_orig_off = align8(static_cast<size_t>(hdr.num_arcs + 1) * sizeof(uint32_t));
+        const size_t b_up_orig_ed = align8(static_cast<size_t>(hdr.num_up_orig) * sizeof(uint32_t));
+        const size_t b_dn_orig_off = align8(static_cast<size_t>(hdr.num_arcs + 1) * sizeof(uint32_t));
+        const size_t b_dn_orig_ed = align8(static_cast<size_t>(hdr.num_down_orig) * sizeof(uint32_t));
+        const size_t b_tri = align8(static_cast<size_t>(hdr.num_triangles) * sizeof(LowerTriangle));
+
+        const size_t expected_size = sizeof(BinaryHeader) + b_rank + b_up_off + b_arc_from +
+                                     b_arc_to + b_up_orig_off + b_up_orig_ed +
+                                     b_dn_orig_off + b_dn_orig_ed + b_tri;
+
+        if (file_size != expected_size) {
+            ::munmap(addr, file_size);
+            return false;
+        }
+
+        clear_owned_vectors();
+        mapped.reset();
+        mapped.addr = addr;
+        mapped.length = file_size;
+
+        num_nodes = static_cast<uint32_t>(hdr.num_nodes);
+        num_edges_cached = static_cast<uint32_t>(hdr.num_edges);
+        num_arcs = static_cast<uint32_t>(hdr.num_arcs);
+        cached_checksum = hdr.graph_checksum;
+
+        const auto* base = static_cast<const std::byte*>(addr) + sizeof(BinaryHeader);
+        auto take_u32 = [&](size_t count, size_t aligned_bytes) -> std::span<const uint32_t> {
+            std::span<const uint32_t> sp(reinterpret_cast<const uint32_t*>(base), count);
+            base += aligned_bytes;
+            return sp;
+        };
+
+        rank = take_u32(num_nodes, b_rank);
+        up_offsets = take_u32(num_nodes + 1, b_up_off);
+        arc_from = take_u32(num_arcs, b_arc_from);
+        arc_to = take_u32(num_arcs, b_arc_to);
+        up_orig_offsets = take_u32(num_arcs + 1, b_up_orig_off);
+        up_orig_edges = take_u32(static_cast<size_t>(hdr.num_up_orig), b_up_orig_ed);
+        down_orig_offsets = take_u32(num_arcs + 1, b_dn_orig_off);
+        down_orig_edges = take_u32(static_cast<size_t>(hdr.num_down_orig), b_dn_orig_ed);
+        triangles = std::span<const LowerTriangle>(
+            reinterpret_cast<const LowerTriangle*>(base),
+            static_cast<size_t>(hdr.num_triangles)
+        );
+
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        stats_ = CCHStats{};
+        stats_.topology_mmap_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        stats_.total_arcs = num_arcs;
+        stats_.shortcut_arcs = static_cast<size_t>(hdr.shortcut_arcs);
+        stats_.lower_triangles = static_cast<size_t>(hdr.num_triangles);
+        stats_.archive_bytes = file_size;
+        stats_.max_up_degree = static_cast<uint32_t>(hdr.max_up_degree);
+        stats_.loaded_from_mmap = true;
+        return true;
     }
 
     void customize(
@@ -671,3 +946,5 @@ public:
         return stats_;
     }
 };
+
+using CCHQueryResult = CustomizableCH::CCHQueryResult;

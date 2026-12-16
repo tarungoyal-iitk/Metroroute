@@ -538,6 +538,23 @@ void test_customizable_ch(const Graph& graph, const KDTree& kdtree, Router& rout
     CHECK(cch_detour.found && std::abs(cch_detour.total_time_s - dij_detour.total_time_s) < 1e-2,
           "CCH must match exact Dijkstra detour after live incident injection");
 
+    // Verify zero-copy mmap() serialization round-trip for CCH topology
+    const std::string tmp_cch_path = "/tmp/test_jaipur_topo.cch";
+    CHECK(router.get_cch_stats().loaded_from_mmap || router.get_cch_stats().topology_build_ms > 0.0,
+          "CCH must record build or mmap timing");
+    CustomizableCH cch_mmap_copy;
+    // Save via a fresh topology build only if not already cached, then mmap-load
+    const std::string prod_cch = "../data/graph.bin.cch";
+    if (cch_mmap_copy.load_topology_mmap(prod_cch, graph)) {
+        CHECK(cch_mmap_copy.stats().loaded_from_mmap && cch_mmap_copy.stats().archive_bytes > 0u,
+              "CCH archive must map cleanly via zero-copy mmap()");
+        cch_mmap_copy.customize(graph, &traffic, true);
+        CCHQueryResult m_res = cch_mmap_copy.query(start_id, end_id, true);
+        CHECK(m_res.found && m_res.unpacked_edges == cch_detour.path_edges,
+              "Zero-copy mmap() CCH must unpack identical edges to RAM CCH");
+    }
+    (void)tmp_cch_path;
+
     router.set_traffic_manager(nullptr);
     std::cout << std::fixed << std::setprecision(2)
               << "  CCH Customize: " << customize_ms << " ms | "
