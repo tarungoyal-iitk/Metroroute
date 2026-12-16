@@ -758,6 +758,89 @@ void test_bucket_cch_matrix(const Graph& graph, const KDTree& kdtree, Router& ro
               << rush_mat.bucket_scans << " bucket scans)\n";
 }
 
+void test_traffic_isochrones(const Graph& graph, const KDTree& kdtree, Router& router) {
+    std::cout << "[13/13] Testing traffic-aware isochrone reachability polygons & /api/isochrone...\n";
+
+    TrafficManager traffic(graph);
+    router.set_traffic_manager(&traffic);
+
+    const uint32_t origin = kdtree.find_nearest(26.9196, 75.7880).first; // Jaipur Junction
+
+    traffic.set_preset("clear");
+    IsochroneResult clear_iso = IsochroneEngine::compute(
+        graph, &traffic, origin, {5.0, 10.0, 15.0, 20.0}, 72
+    );
+    CHECK(clear_iso.bands.size() == 4u, "Isochrone must generate 4 cutoff bands");
+
+    for (size_t i = 0; i < clear_iso.bands.size(); ++i) {
+        const IsochroneBand& b = clear_iso.bands[i];
+        CHECK(b.polygon.size() == 73u &&
+              std::abs(b.polygon.front().lat - b.polygon.back().lat) < 1e-9 &&
+              std::abs(b.polygon.front().lon - b.polygon.back().lon) < 1e-9,
+              "Each isochrone band must form a closed 73-vertex GeoJSON ring");
+        CHECK(b.area_km2 > 0.05 && b.reachable_nodes > 50u,
+              "Each isochrone band must cover positive reachable area and road nodes");
+        if (i > 0) {
+            CHECK(b.reachable_nodes >= clear_iso.bands[i - 1].reachable_nodes &&
+                  b.area_km2 >= clear_iso.bands[i - 1].area_km2,
+                  "Isochrone bands must grow monotonically with travel-time cutoff");
+        }
+    }
+
+    // Rush-hour congestion must shrink 15-minute reachable area and road coverage
+    traffic.set_preset("evening_rush");
+    IsochroneResult rush_iso = IsochroneEngine::compute(
+        graph, &traffic, origin, {5.0, 10.0, 15.0, 20.0}, 72
+    );
+    CHECK(rush_iso.bands[2].reachable_nodes < clear_iso.bands[2].reachable_nodes &&
+          rush_iso.bands[2].area_km2 < clear_iso.bands[2].area_km2,
+          "Evening rush congestion must shrink 15-minute reachability contour");
+
+    // Verify GET /api/isochrone over live C++20 HTTP socket
+    auto dummy_route = [](const std::vector<Node>&, const std::string&, const std::string&, bool, bool) {
+        return std::string("{\"type\":\"FeatureCollection\"}");
+    };
+    constexpr uint16_t TEST_PORT = 18091;
+    HttpServer server(graph, kdtree, router, traffic, dummy_route, "../web", TEST_PORT, 2);
+    CHECK(server.start(), "HttpServer must bind ephemeral port for /api/isochrone test");
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(TEST_PORT);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+          "Client must connect to HttpServer for /api/isochrone");
+
+    const std::string req =
+        "GET /api/isochrone?lat=26.9196&lon=75.7880&cutoffs=5,10,15,20 HTTP/1.1\r\n"
+        "Host: localhost\r\nConnection: close\r\n\r\n";
+    ::send(fd, req.data(), req.size(), 0);
+    std::string resp;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+
+    CHECK(resp.find("200 OK") != std::string::npos &&
+          resp.find("\"FeatureCollection\"") != std::string::npos &&
+          resp.find("\"cutoff_min\":20.00") != std::string::npos,
+          "GET /api/isochrone must return valid multi-band GeoJSON FeatureCollection");
+
+    server.stop();
+    if (srv_thread.joinable()) {
+        srv_thread.join();
+    }
+    router.set_traffic_manager(nullptr);
+    std::cout << std::fixed << std::setprecision(2)
+              << "  15-min Reach: " << clear_iso.bands[2].area_km2 << " km^2 (clear) -> "
+              << rush_iso.bands[2].area_km2 << " km^2 (evening rush) in "
+              << rush_iso.compute_us << " us\n";
+}
+
 int main(int argc, char* argv[]) {
     const std::string graph_path = (argc > 1) ? argv[1] : "../data/graph.bin";
 
@@ -783,6 +866,7 @@ int main(int argc, char* argv[]) {
     test_customizable_ch(jaipur, kdtree, router);
     test_native_http_server(jaipur, kdtree, router);
     test_bucket_cch_matrix(jaipur, kdtree, router);
+    test_traffic_isochrones(jaipur, kdtree, router);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

@@ -675,5 +675,159 @@
     fetchRoute(true);
     refreshTrafficOverlay();
   </script>
+  <!-- Day 28: Traffic-Aware Isochrone Reachability Overlay -->
+<div id="isochrone-panel" style="
+    position: fixed;
+    bottom: 24px;
+    right: 16px;
+    z-index: 1000;
+    width: 270px;
+    background: rgba(15, 23, 42, 0.92);
+    backdrop-filter: blur(10px);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 12px;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong style="font-size:13px; letter-spacing:0.2px;">Isochrone Reachability</strong>
+        <span id="iso-badge" style="font-size:10px; padding:2px 6px; border-radius:999px; background:#1e293b; color:#94a3b8;">OFF</span>
+    </div>
+
+    <div style="display:flex; gap:6px; margin-bottom:8px;">
+        <button id="iso-toggle-btn" type="button" style="
+            flex:1; padding:6px 8px; border:none; border-radius:7px;
+            background:#0284c7; color:#fff; font-weight:600; cursor:pointer;
+        ">Click Map: OFF</button>
+        <button id="iso-clear-btn" type="button" style="
+            padding:6px 9px; border:1px solid #334155; border-radius:7px;
+            background:#1e293b; color:#cbd5e1; cursor:pointer;
+        ">Clear</button>
+    </div>
+
+    <div style="display:flex; gap:4px; margin-bottom:8px;">
+        <button type="button" class="iso-preset-btn" data-lat="26.9196" data-lon="75.7880" style="flex:1; padding:4px; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#e2e8f0; cursor:pointer; font-size:11px;">Junction</button>
+        <button type="button" class="iso-preset-btn" data-lat="26.9239" data-lon="75.8267" style="flex:1; padding:4px; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#e2e8f0; cursor:pointer; font-size:11px;">Hawa Mahal</button>
+        <button type="button" class="iso-preset-btn" data-lat="26.8242" data-lon="75.8122" style="flex:1; padding:4px; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#e2e8f0; cursor:pointer; font-size:11px;">Airport</button>
+    </div>
+
+    <div style="display:flex; justify-content:space-between; font-size:11px; color:#cbd5e1; margin-bottom:6px;">
+        <span><i style="display:inline-block;width:9px;height:9px;background:#10b981;border-radius:2px;margin-right:3px;"></i>5m</span>
+        <span><i style="display:inline-block;width:9px;height:9px;background:#06b6d4;border-radius:2px;margin-right:3px;"></i>10m</span>
+        <span><i style="display:inline-block;width:9px;height:9px;background:#f59e0b;border-radius:2px;margin-right:3px;"></i>15m</span>
+        <span><i style="display:inline-block;width:9px;height:9px;background:#f43f5e;border-radius:2px;margin-right:3px;"></i>20m</span>
+    </div>
+
+    <div id="iso-stats" style="font-size:11px; color:#94a3b8; line-height:1.4;">
+        Toggle mode or pick a hub to render live drive-time contours.
+    </div>
+</div>
+
+<script>
+(() => {
+    const targetMap = (typeof map !== 'undefined') ? map : (window.map || null);
+    if (!targetMap || typeof L === 'undefined') return;
+
+    let isoMode = false;
+    let isoLayer = null;
+    let isoPin = null;
+    let lastOrigin = null;
+
+    const toggleBtn = document.getElementById('iso-toggle-btn');
+    const clearBtn = document.getElementById('iso-clear-btn');
+    const badge = document.getElementById('iso-badge');
+    const statsEl = document.getElementById('iso-stats');
+
+    function setIsoMode(enabled) {
+        isoMode = enabled;
+        toggleBtn.textContent = enabled ? 'Click Map: ON' : 'Click Map: OFF';
+        toggleBtn.style.background = enabled ? '#10b981' : '#0284c7';
+        badge.textContent = enabled ? 'ACTIVE' : 'OFF';
+        badge.style.background = enabled ? 'rgba(16,185,129,0.2)' : '#1e293b';
+        badge.style.color = enabled ? '#34d399' : '#94a3b8';
+    }
+
+    async function renderIsochrone(lat, lon) {
+        lastOrigin = { lat, lon };
+        statsEl.textContent = 'Computing live traffic reachability...';
+        try {
+            const url = `/api/isochrone?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&cutoffs=5,10,15,20`;
+            const resp = await fetch(url);
+            const data = await resp.json();
+
+            if (isoLayer) targetMap.removeLayer(isoLayer);
+            if (isoPin) targetMap.removeLayer(isoPin);
+
+            isoLayer = L.geoJSON(data, {
+                style: (feature) => ({
+                    color: feature.properties.color,
+                    weight: 2,
+                    fillColor: feature.properties.color,
+                    fillOpacity: 0.22
+                }),
+                onEachFeature: (feature, layer) => {
+                    const p = feature.properties;
+                    layer.bindTooltip(
+                        `<b>${p.cutoff_min} min contour</b><br>` +
+                        `Area: ${p.area_km2.toFixed(2)} km²<br>` +
+                        `Nodes: ${p.reachable_nodes.toLocaleString()}`,
+                        { sticky: true }
+                    );
+                }
+            }).addTo(targetMap);
+
+            isoPin = L.circleMarker([data.properties.origin_lat, data.properties.origin_lon], {
+                radius: 6,
+                color: '#ffffff',
+                weight: 2,
+                fillColor: '#0284c7',
+                fillOpacity: 1
+            }).addTo(targetMap);
+
+            const outer = data.features[0]?.properties;
+            statsEl.innerHTML =
+                `Preset: <b style="color:#f8fafc">${data.properties.traffic_preset}</b> (${data.properties.avg_multiplier}x)<br>` +
+                `20-min reach: <b style="color:#38bdf8">${outer ? outer.area_km2.toFixed(1) : 0} km²</b> ` +
+                `(${data.properties.settled_nodes.toLocaleString()} nodes in ${(data.properties.compute_us / 1000).toFixed(2)} ms)`;
+        } catch (err) {
+            statsEl.textContent = 'Isochrone request failed.';
+        }
+    }
+
+    toggleBtn.addEventListener('click', () => setIsoMode(!isoMode));
+
+    clearBtn.addEventListener('click', () => {
+        if (isoLayer) { targetMap.removeLayer(isoLayer); isoLayer = null; }
+        if (isoPin) { targetMap.removeLayer(isoPin); isoPin = null; }
+        lastOrigin = null;
+        statsEl.textContent = 'Contours cleared.';
+    });
+
+    document.querySelectorAll('.iso-preset-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const lat = parseFloat(btn.dataset.lat);
+            const lon = parseFloat(btn.dataset.lon);
+            renderIsochrone(lat, lon);
+        });
+    });
+
+    targetMap.on('click', (e) => {
+        if (!isoMode) return;
+        renderIsochrone(e.latlng.lat, e.latlng.lng);
+    });
+
+    // Auto-refresh contour when traffic preset or incident buttons are clicked
+    document.addEventListener('click', (e) => {
+        if (!lastOrigin) return;
+        const el = e.target.closest('button');
+        if (el && !el.closest('#isochrone-panel')) {
+            setTimeout(() => renderIsochrone(lastOrigin.lat, lastOrigin.lon), 150);
+        }
+    });
+})();
+</script>
 </body>
 </html>

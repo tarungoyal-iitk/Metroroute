@@ -5,6 +5,7 @@
 #include "TrafficManager.hpp"
 #include "Router.hpp"
 #include "HttpServer.hpp"
+#include "Isochrone.hpp"
 #include <sstream>
 #include <chrono>
 #include <cmath>
@@ -228,7 +229,15 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     );
     std::cout << "Bucket CCH 10x10 Matrix (100 pairs): " << m10.query_us << " us | "
               << "Fwd/Bwd states: " << m10.forward_states << "/" << m10.backward_states
-              << " | Bucket scans: " << m10.bucket_scans << "\n";            
+              << " | Bucket scans: " << m10.bucket_scans << "\n";    
+              
+    const uint32_t jpr_jn = kdtree.find_nearest(26.9196, 75.7880).first;
+    IsochroneResult iso = IsochroneEngine::compute(
+        jaipur, nullptr, jpr_jn, {5.0, 10.0, 15.0, 20.0}, 72
+    );
+    std::cout << "Isochrone (5/10/15/20 min, 72 sectors): " << iso.compute_us << " us | "
+              << "Settled: " << iso.settled_nodes << " nodes | "
+              << "20-min reach: " << iso.bands.back().area_km2 << " km^2\n";          
 }
 
 

@@ -4,7 +4,7 @@
 #include "KDTree.hpp"
 #include "Router.hpp"
 #include "TrafficManager.hpp"
-
+#include "Isochrone.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -341,6 +341,71 @@ private:
                 oss << ']';
             }
             oss << "]}";
+            return build_http_response(200, "OK", "application/json", oss.str());
+        }
+
+            if (path == "/api/isochrone") {
+            if (!params.count("lat") || !params.count("lon")) {
+                return build_http_response(
+                    400, "Bad Request", "application/json",
+                    "{\"error\":\"Expected lat and lon query parameters\"}"
+                );
+            }
+
+            double lat = 0.0;
+            double lon = 0.0;
+            try {
+                lat = std::stod(params.at("lat"));
+                lon = std::stod(params.at("lon"));
+            } catch (...) {
+                return build_http_response(
+                    400, "Bad Request", "application/json",
+                    "{\"error\":\"Invalid lat/lon coordinates\"}"
+                );
+            }
+
+            std::vector<double> cutoffs = {5.0, 10.0, 15.0, 20.0};
+            if (params.count("cutoffs") && !params.at("cutoffs").empty()) {
+                cutoffs.clear();
+                std::string_view raw = params.at("cutoffs");
+                size_t pos = 0;
+                while (pos < raw.size() && cutoffs.size() < 8) {
+                    const size_t comma = raw.find(',', pos);
+                    const std::string_view tok = (comma == std::string_view::npos)
+                        ? raw.substr(pos)
+                        : raw.substr(pos, comma - pos);
+                    try {
+                        cutoffs.push_back(std::stod(std::string(tok)));
+                    } catch (...) {
+                        return build_http_response(
+                             400, "Bad Request", "application/json",
+                            "{\"error\":\"Invalid cutoffs list\"}"
+                        );
+                    }
+                    if (comma == std::string_view::npos) {
+                        break;
+                    }
+                    pos = comma + 1;
+                }
+            }
+
+            size_t sectors = 72;
+            if (params.count("sectors")) {
+                try {
+                    sectors = static_cast<size_t>(std::stoul(params.at("sectors")));
+                } catch (...) {
+                    sectors = 72;
+                }
+            }
+
+            const uint32_t origin_node = kdtree.find_nearest(lat, lon).first;
+
+            std::shared_lock<std::shared_mutex> lock(state_mtx);
+            const IsochroneResult iso = IsochroneEngine::compute(
+                graph, &traffic, origin_node, cutoffs, sectors
+            );
+            std::ostringstream oss;
+            IsochroneEngine::write_geojson(oss, iso);
             return build_http_response(200, "OK", "application/json", oss.str());
         }
 
