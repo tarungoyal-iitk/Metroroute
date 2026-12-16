@@ -15,7 +15,9 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <filesystem>
+#include <iomanip>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -155,7 +157,7 @@ private:
             }
             pos = semi + 1;
         }
-        return out.size() >= 2 && out.size() <= 10;
+        return out.size() >= 1 && out.size() <= 25;
     }
 
     static std::string mime_type_for(const std::filesystem::path& p) {
@@ -249,7 +251,10 @@ private:
         if (path == "/api/route") {
             auto wp_it = params.find("waypoints");
             std::vector<Node> waypoints;
-            if (wp_it == params.end() || !parse_waypoints(wp_it->second, waypoints)) {
+            if (wp_it == params.end() ||
+                !parse_waypoints(wp_it->second, waypoints) ||
+                waypoints.size() < 2 ||
+                waypoints.size() > 10) {
                 return build_http_response(
                     400, "Bad Request", "application/json",
                     "{\"error\":\"Expected 2..10 waypoints as lat,lon;lat,lon\"}"
@@ -264,6 +269,79 @@ private:
             std::shared_lock<std::shared_mutex> lock(state_mtx);
             const std::string geojson = route_handler(waypoints, algo, mode, use_turns, optimize);
             return build_http_response(200, "OK", "application/json", geojson);
+        }
+
+        if (path == "/api/matrix") {
+            auto src_it = params.find("sources");
+            std::vector<Node> src_coords;
+            if (src_it == params.end() || !parse_waypoints(src_it->second, src_coords)) {
+                return build_http_response(
+                    400, "Bad Request", "application/json",
+                   "{\"error\":\"Expected 1..25 sources as lat,lon;lat,lon\"}"
+                );
+            }
+
+            std::vector<Node> dst_coords = src_coords;
+            auto dst_it = params.find("targets");
+            if (dst_it != params.end() && !dst_it->second.empty()) {
+                if (!parse_waypoints(dst_it->second, dst_coords)) {
+                    return build_http_response(
+                        400, "Bad Request", "application/json",
+                        "{\"error\":\"Expected 1..25 targets as lat,lon;lat,lon\"}"
+                    );
+                }
+            }
+
+            const std::string mode_str = params.count("mode") ? params.at("mode") : "time";
+            const RoutingMode rmode = (mode_str == "distance")
+                ? RoutingMode::SHORTEST_DISTANCE
+                : RoutingMode::FASTEST_TIME;
+ 
+            std::vector<uint32_t> src_nodes;
+            src_nodes.reserve(src_coords.size());
+            for (const Node& pt : src_coords) {
+                src_nodes.push_back(kdtree.find_nearest(pt.lat, pt.lon).first);
+            }
+
+            std::vector<uint32_t> dst_nodes;
+            dst_nodes.reserve(dst_coords.size());
+            for (const Node& pt : dst_coords) {
+                dst_nodes.push_back(kdtree.find_nearest(pt.lat, pt.lon).first);
+            }
+
+            std::shared_lock<std::shared_mutex> lock(state_mtx);
+            const CCHMatrixResult mres = router.compute_cost_matrix(src_nodes, dst_nodes, rmode);
+            const TrafficSummary ts = traffic.summary();
+
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(2)
+                << "{\"mode\":\"" << (rmode == RoutingMode::FASTEST_TIME ? "time" : "distance") << "\","
+                << "\"unit\":\"" << (rmode == RoutingMode::FASTEST_TIME ? "seconds" : "meters") << "\","
+                << "\"sources\":" << src_nodes.size() << ","
+                << "\"targets\":" << dst_nodes.size() << ","
+                << "\"forward_states\":" << mres.forward_states << ","
+                << "\"backward_states\":" << mres.backward_states << ","
+                << "\"bucket_scans\":" << mres.bucket_scans << ","
+                << "\"query_us\":" << mres.query_us << ","
+                << "\"traffic_preset\":\"" << json_escape(ts.preset) << "\","
+                << "\"matrix\":[";
+
+            for (size_t i = 0; i < mres.matrix.size(); ++i) {
+                if (i > 0) oss << ',';
+                oss << '[';
+                for (size_t j = 0; j < mres.matrix[i].size(); ++j) {
+                     if (j > 0) oss << ',';
+                    const double val = mres.matrix[i][j];
+                    if (std::isfinite(val)) {
+                        oss << val;
+                    } else {
+                        oss << "null";
+                    }
+                }
+                oss << ']';
+            }
+            oss << "]}";
+            return build_http_response(200, "OK", "application/json", oss.str());
         }
 
         if (path == "/api/traffic") {

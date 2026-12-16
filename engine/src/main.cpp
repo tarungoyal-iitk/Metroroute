@@ -211,7 +211,24 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     std::cout << "Parallel Customize (" << cchs.worker_threads << " threads, "
               << cchs.parallel_levels << " DAG levels): " << cchs.last_customize_ms << " ms ("
               << cchs.lower_triangles << " triangles, "
-              << cchs.shortcut_arcs << " shortcuts)\n";        
+              << cchs.shortcut_arcs << " shortcuts)\n";     
+              
+    const std::vector<Node> sample_pts = {
+        {26.9196, 75.7880}, {26.9239, 75.8267}, {26.8922, 75.8154}, {26.9855, 75.8513},
+        {26.8242, 75.8122}, {26.9373, 75.8155}, {26.9124, 75.7873}, {26.8549, 75.8243},
+        {26.9525, 75.8427}, {26.8851, 75.7640}
+    };
+    std::vector<uint32_t> matrix_nodes;
+    matrix_nodes.reserve(sample_pts.size());
+    for (const Node& pt : sample_pts) {
+        matrix_nodes.push_back(kdtree.find_nearest(pt.lat, pt.lon).first);
+    }
+    CCHMatrixResult m10 = router.compute_cost_matrix(
+        matrix_nodes, matrix_nodes, RoutingMode::FASTEST_TIME
+    );
+    std::cout << "Bucket CCH 10x10 Matrix (100 pairs): " << m10.query_us << " us | "
+              << "Fwd/Bwd states: " << m10.forward_states << "/" << m10.backward_states
+              << " | Bucket scans: " << m10.bucket_scans << "\n";            
 }
 
 

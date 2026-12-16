@@ -907,6 +907,14 @@ public:
          std::move(q.explored_bwd)
      );
  }
+    CCHMatrixResult compute_cost_matrix(
+        const std::vector<uint32_t>& sources,
+        const std::vector<uint32_t>& targets,
+        RoutingMode mode = RoutingMode::FASTEST_TIME
+    ) const {
+        ensure_cch_customized(mode);
+        return cch.compute_distance_matrix(sources, targets, false);
+    }
 
     double get_landmark_build_ms() const {
         return landmark_build_ms;
@@ -1092,19 +1100,32 @@ public:
         constexpr double UNREACHABLE = 1e15;
         std::vector<std::vector<double>> cost(k, std::vector<double>(k, UNREACHABLE));
 
-        for (size_t i = 0; i < k; ++i) {
-            cost[i][i] = 0.0;
-            for (size_t j = 0; j < k; ++j) {
-                if (i == j) {
-                    continue;
+        if (!use_turn_penalties) {
+            CCHMatrixResult mat = compute_cost_matrix(waypoint_nodes, waypoint_nodes, mode);
+            for (size_t i = 0; i < k; ++i) {
+                for (size_t j = 0; j < k; ++j) {
+                    if (i == j) {
+                        cost[i][j] = 0.0;
+                    } else if (std::isfinite(mat.matrix[i][j])) {
+                        cost[i][j] = mat.matrix[i][j];
+                    }
                 }
-                RouteResult leg = find_shortest_path_bidir_alt(
-                    waypoint_nodes[i], waypoint_nodes[j], mode, use_turn_penalties
-                );
-                if (leg.found) {
-                    cost[i][j] = (mode == RoutingMode::FASTEST_TIME)
-                        ? leg.total_time_s
-                        : leg.total_distance_m;
+            }
+        } else {
+            for (size_t i = 0; i < k; ++i) {
+                cost[i][i] = 0.0;
+                for (size_t j = 0; j < k; ++j) {
+                    if (i == j) {
+                       continue;
+                    }
+                    RouteResult leg = find_shortest_path_bidir_alt(
+                        waypoint_nodes[i], waypoint_nodes[j], mode, use_turn_penalties
+                    );
+                    if (leg.found) {
+                        cost[i][j] = (mode == RoutingMode::FASTEST_TIME)
+                            ? leg.total_time_s
+                            : leg.total_distance_m;
+                    }
                 }
             }
         }

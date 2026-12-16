@@ -502,6 +502,14 @@ public:
         std::vector<uint32_t> unpacked_edges;
     };
 
+    struct CCHMatrixResult {
+        std::vector<std::vector<double>> matrix;
+        uint32_t forward_states = 0;
+        uint32_t backward_states = 0;
+        uint64_t bucket_scans = 0;
+        double query_us = 0.0;
+    };
+
     CustomizableCH() : pool(std::make_unique<ParallelPool>()) {
         stats_.worker_threads = static_cast<uint32_t>(pool->total_workers);
     }
@@ -1203,7 +1211,206 @@ public:
         }
         return res;
     }
+    CCHMatrixResult compute_distance_matrix(
+        const std::vector<uint32_t>& sources,
+        const std::vector<uint32_t>& targets,
+        bool use_stall_on_demand = false
+    ) const {
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        constexpr double INF_D = std::numeric_limits<double>::infinity();
 
+        CCHMatrixResult res;
+        const size_t num_src = sources.size();
+        const size_t num_dst = targets.size();
+        res.matrix.assign(num_src, std::vector<double>(num_dst, INF_D));
+
+        if (num_src == 0 || num_dst == 0 || up_w.empty() || num_nodes == 0) {
+            return res;
+        }
+
+        struct BucketEntry {
+            uint32_t target_idx;
+            float dist;
+        };
+
+        struct SingleConeScratch {
+            std::vector<float> dist;
+            std::vector<uint8_t> settled;
+            std::vector<uint32_t> touched;
+
+            void ensure(size_t n) {
+                if (dist.size() != n) {
+                    dist.assign(n, std::numeric_limits<float>::infinity());
+                    settled.assign(n, 0);
+                }
+            }
+
+            void reset() {
+                for (uint32_t u : touched) {
+                    dist[u] = std::numeric_limits<float>::infinity();
+                    settled[u] = 0;
+                }
+                touched.clear();
+            }
+        };
+
+        thread_local std::vector<std::vector<BucketEntry>> buckets;
+        thread_local std::vector<uint8_t> bucket_marked;
+        thread_local std::vector<uint32_t> bucket_touched;
+        thread_local SingleConeScratch cone;
+
+        if (buckets.size() != num_nodes) {
+            buckets.assign(num_nodes, {});
+            bucket_marked.assign(num_nodes, 0);
+        }
+        cone.ensure(num_nodes);
+
+        using State = std::pair<float, uint32_t>;
+        std::priority_queue<State, std::vector<State>, std::greater<State>> pq;
+
+        // Phase 1: Backward upward cones from each target -> populate hub buckets
+        for (size_t j = 0; j < num_dst; ++j) {
+            const uint32_t t = targets[j];
+            if (t >= num_nodes) {
+                continue;
+            }
+  
+            cone.touched.push_back(t);
+            cone.dist[t] = 0.0f;
+            pq.push({0.0f, t});
+
+            while (!pq.empty()) {
+                auto [d, u] = pq.top();
+                pq.pop();
+
+                if (d > cone.dist[u] || cone.settled[u]) {
+                     continue;
+                }
+                cone.settled[u] = 1;
+                ++res.backward_states;
+
+                if (!bucket_marked[u]) {
+                    bucket_marked[u] = 1;
+                    bucket_touched.push_back(u);
+                }
+                buckets[u].push_back({static_cast<uint32_t>(j), d});
+
+             bool stalled = false;
+             if (use_stall_on_demand) {
+                 for (uint32_t arc = up_offsets[u]; arc < up_offsets[u + 1]; ++arc) {
+                     const float uw = up_w[arc];
+                     if (!std::isfinite(uw)) {
+                         continue;
+                     }
+                     const uint32_t w = arc_to[arc];
+                     if (cone.dist[w] + uw < d) {
+                         stalled = true;
+                         break;
+                     }
+                 }
+             }
+
+                if (!stalled) {
+                    for (uint32_t arc = up_offsets[u]; arc < up_offsets[u + 1]; ++arc) {
+                       const float dw = down_w[arc];
+                        if (!std::isfinite(dw)) {
+                        continue;
+                        }
+                        const uint32_t v = arc_to[arc];
+                        const float nd = d + dw;
+                        if (nd < cone.dist[v]) {
+                            if (!std::isfinite(cone.dist[v]) && !cone.settled[v]) {
+                                cone.touched.push_back(v);
+                             }
+                            cone.dist[v] = nd;
+                            pq.push({nd, v});
+                        }
+                    }
+                }
+            }
+
+          cone.reset();
+        }
+
+     // Phase 2: Forward upward cones from each source -> intersect target buckets
+        for (size_t i = 0; i < num_src; ++i) {
+            const uint32_t s = sources[i];
+            if (s >= num_nodes) {
+                continue;
+            }
+
+            cone.touched.push_back(s);
+            cone.dist[s] = 0.0f;
+            pq.push({0.0f, s});
+
+            while (!pq.empty()) {
+                auto [d, u] = pq.top();
+                pq.pop();
+ 
+                if (d > cone.dist[u] || cone.settled[u]) {
+                    continue;
+                }
+                cone.settled[u] = 1;
+                ++res.forward_states;
+
+                if (!buckets[u].empty()) {
+                    const double d_up = static_cast<double>(d);
+                    for (const BucketEntry& entry : buckets[u]) {
+                        ++res.bucket_scans;
+                         const double cand = d_up + static_cast<double>(entry.dist);
+                        if (cand < res.matrix[i][entry.target_idx]) {
+                            res.matrix[i][entry.target_idx] = cand;
+                        }
+                    }
+                }
+
+                bool stalled = false;
+                if (use_stall_on_demand) {
+                    for (uint32_t arc = up_offsets[u]; arc < up_offsets[u + 1]; ++arc) {
+                        const float dw = down_w[arc];
+                        if (!std::isfinite(dw)) {
+                            continue;
+                        }
+                        const uint32_t w = arc_to[arc];
+                        if (cone.dist[w] + dw < d) {
+                            stalled = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!stalled) {
+                    for (uint32_t arc = up_offsets[u]; arc < up_offsets[u + 1]; ++arc) {
+                        const float uw = up_w[arc];
+                        if (!std::isfinite(uw)) {
+                            continue;
+                        }
+                        const uint32_t v = arc_to[arc];
+                        const float nd = d + uw;
+                        if (nd < cone.dist[v]) {
+                            if (!std::isfinite(cone.dist[v]) && !cone.settled[v]) {
+                                cone.touched.push_back(v);
+                            }
+                            cone.dist[v] = nd;
+                            pq.push({nd, v});
+                        }
+                    }
+                }
+            }
+
+            cone.reset();
+        }
+ 
+        for (uint32_t u : bucket_touched) {
+            buckets[u].clear();
+            bucket_marked[u] = 0;
+        }
+        bucket_touched.clear();
+
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        res.query_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        return res;
+    }
     const CCHStats& stats() const noexcept {
         return stats_;
     }
@@ -1213,3 +1420,4 @@ public:
 };
 
 using CCHQueryResult = CustomizableCH::CCHQueryResult;
+using CCHMatrixResult = CustomizableCH::CCHMatrixResult;

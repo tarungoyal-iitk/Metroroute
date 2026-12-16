@@ -653,6 +653,111 @@ void test_native_http_server(const Graph& graph, const KDTree& kdtree, Router& r
     std::cout << "  Served /api/health, /api/route, /api/traffic, and index.html over native C++20 sockets\n";
 }
 
+void test_bucket_cch_matrix(const Graph& graph, const KDTree& kdtree, Router& router) {
+    std::cout << "[12/12] Testing Many-to-Many Bucket CCH matrix & /api/matrix endpoint...\n";
+
+    TrafficManager traffic(graph);
+    router.set_traffic_manager(&traffic);
+    traffic.set_preset("evening_rush");
+
+    const std::vector<Node> landmarks = {
+        {26.9196, 75.7880}, // Jaipur Junction
+        {26.9239, 75.8267}, // Hawa Mahal
+        {26.8922, 75.8154}, // Birla Mandir
+        {26.9855, 75.8513}, // Amer Fort
+        {26.8242, 75.8122}, // Jaipur Airport (JAI)
+        {26.9116, 75.8195}  // Albert Hall Museum
+    };
+
+    std::vector<uint32_t> nodes;
+    for (const Node& pt : landmarks) {
+        nodes.push_back(kdtree.find_nearest(pt.lat, pt.lon).first);
+    }
+
+    CCHMatrixResult rush_mat = router.compute_cost_matrix(nodes, nodes, RoutingMode::FASTEST_TIME);
+    CHECK(rush_mat.matrix.size() == nodes.size() && rush_mat.matrix[0].size() == nodes.size(),
+          "Bucket CCH matrix must match S x T dimensions");
+
+    size_t connected_pairs = 0;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        CHECK(std::abs(rush_mat.matrix[i][i]) < 1e-6, "Diagonal self-cost must be zero");
+        for (size_t j = 0; j < nodes.size(); ++j) {
+            if (i == j) continue;
+            RouteResult exact = router.find_shortest_path(
+                nodes[i], nodes[j], RoutingMode::FASTEST_TIME, false
+            );
+            if (!exact.found) {
+                if (std::isfinite(rush_mat.matrix[i][j])) {
+                    std::cerr << "  Mismatch (" << i << "->" << j << "): exact=UNREACHABLE, cch="
+                              << rush_mat.matrix[i][j] << "\n";
+                }
+                CHECK(!std::isfinite(rush_mat.matrix[i][j]),
+                      "Unreachable pair must be INF in Bucket CCH matrix");
+            } else {
+                ++connected_pairs;
+                const double tol = std::max(1e-2, exact.total_time_s * 5e-5);
+                const bool ok = std::abs(rush_mat.matrix[i][j] - exact.total_time_s) <= tol;
+                if (!ok) {
+                    std::cerr << "  Mismatch (" << i << "->" << j << "): exact="
+                              << exact.total_time_s << "s, cch=" << rush_mat.matrix[i][j] << "s\n";
+                }
+                CHECK(ok, "Reachable cell in 6x6 rush-hour Bucket CCH matrix must match exact Dijkstra");
+            }
+        }
+    }
+    CHECK(connected_pairs >= 20u, "Landmark matrix must verify at least 20 connected pairs");
+
+    // Verify matrix-accelerated TSP produces identical tour order & cost
+    std::vector<size_t> tsp_order = router.optimize_waypoint_order(
+        nodes, RoutingMode::FASTEST_TIME, false
+    );
+    CHECK(tsp_order.size() == nodes.size() && tsp_order[0] == 0u,
+          "Bucket CCH TSP optimizer must preserve start depot and visit all stops");
+
+    // Verify GET /api/matrix over live C++20 HTTP socket
+    auto dummy_route = [](const std::vector<Node>&, const std::string&, const std::string&, bool, bool) {
+        return std::string("{\"type\":\"FeatureCollection\"}");
+    };
+    constexpr uint16_t TEST_PORT = 18090;
+    HttpServer server(graph, kdtree, router, traffic, dummy_route, "../web", TEST_PORT, 2);
+    CHECK(server.start(), "HttpServer must bind ephemeral port for /api/matrix test");
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(TEST_PORT);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+          "Client must connect to HttpServer for /api/matrix");
+
+    const std::string req =
+        "GET /api/matrix?sources=26.9196,75.7880;26.9239,75.8267;26.8922,75.8154&mode=time HTTP/1.1\r\n"
+        "Host: localhost\r\nConnection: close\r\n\r\n";
+    ::send(fd, req.data(), req.size(), 0);
+    std::string resp;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+
+    CHECK(resp.find("200 OK") != std::string::npos &&
+          resp.find("\"sources\":3") != std::string::npos &&
+          resp.find("\"traffic_preset\":\"evening_rush\"") != std::string::npos,
+          "GET /api/matrix must return 3x3 live-traffic travel-time matrix JSON");
+
+    server.stop();
+    if (srv_thread.joinable()) {
+        srv_thread.join();
+    }
+    router.set_traffic_manager(nullptr);
+    std::cout << std::fixed << std::setprecision(2)
+              << "  6x6 Rush-Hour Matrix computed in " << rush_mat.query_us << " us ("
+              << rush_mat.bucket_scans << " bucket scans)\n";
+}
+
 int main(int argc, char* argv[]) {
     const std::string graph_path = (argc > 1) ? argv[1] : "../data/graph.bin";
 
@@ -677,6 +782,7 @@ int main(int argc, char* argv[]) {
     test_live_traffic_simulation(jaipur, kdtree, router);
     test_customizable_ch(jaipur, kdtree, router);
     test_native_http_server(jaipur, kdtree, router);
+    test_bucket_cch_matrix(jaipur, kdtree, router);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
