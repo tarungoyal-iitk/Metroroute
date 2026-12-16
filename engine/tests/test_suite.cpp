@@ -4,6 +4,7 @@
 #include "Graph.hpp"
 #include "KDTree.hpp"
 #include "Router.hpp"
+#include "HttpServer.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -562,6 +563,84 @@ void test_customizable_ch(const Graph& graph, const KDTree& kdtree, Router& rout
               << dij_rush.nodes_explored << " nodes\n";
 }
 
+void test_native_http_server(const Graph& graph, const KDTree& kdtree, Router& router) {
+    std::cout << "[11/11] Testing native C++20 multi-threaded POSIX HTTP server...\n";
+
+    TrafficManager traffic(graph);
+    router.set_traffic_manager(&traffic);
+
+    auto route_cb = [&](
+        const std::vector<Node>& wps,
+        const std::string& algo,
+        const std::string& mode,
+        bool use_turns,
+        bool optimize
+    ) -> std::string {
+        (void)optimize;
+        auto [s_id, d1] = kdtree.find_nearest(wps.front().lat, wps.front().lon);
+        auto [t_id, d2] = kdtree.find_nearest(wps.back().lat, wps.back().lon);
+        (void)d1;
+        (void)d2;
+        RoutingMode rmode = (mode == "distance") ? RoutingMode::SHORTEST_DISTANCE : RoutingMode::FASTEST_TIME;
+        RouteResult res = router.find_route_by_algo(s_id, t_id, rmode, use_turns, algo);
+        std::ostringstream oss;
+        oss << "{\"type\":\"FeatureCollection\",\"properties\":{\"found\":"
+            << (res.found ? "true" : "false") << ",\"distance_m\":" << res.total_distance_m << "}}";
+        return oss.str();
+    };
+
+    constexpr uint16_t TEST_PORT = 18089;
+    HttpServer server(graph, kdtree, router, traffic, route_cb, "../web", TEST_PORT, 2);
+    CHECK(server.start(), "HttpServer must bind ephemeral test port");
+
+    std::thread srv_thread([&]() { server.serve_forever(); });
+
+    auto http_get = [&](const std::string& path) -> std::string {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return {};
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(TEST_PORT);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+            ::close(fd);
+            return {};
+        }
+        std::string req = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        ::send(fd, req.data(), req.size(), 0);
+        std::string resp;
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        return resp;
+    };
+
+    const std::string health = http_get("/api/health");
+    CHECK(health.find("200 OK") != std::string::npos && health.find("\"status\":\"ok\"") != std::string::npos,
+          "GET /api/health must return 200 OK JSON");
+
+    const std::string route = http_get("/api/route?waypoints=26.9196,75.7880;26.9239,75.8267&algo=ch");
+    CHECK(route.find("200 OK") != std::string::npos && route.find("\"found\":true") != std::string::npos,
+          "GET /api/route must compute valid route over HTTP");
+
+    const std::string preset = http_get("/api/traffic?action=preset&preset=evening_rush");
+    CHECK(preset.find("200 OK") != std::string::npos && preset.find("\"evening_rush\"") != std::string::npos,
+          "GET /api/traffic preset must update shared TrafficManager");
+
+    const std::string html = http_get("/");
+    CHECK(html.find("200 OK") != std::string::npos && html.find("MetroRoute Jaipur") != std::string::npos,
+          "GET / must serve web/index.html directly from C++");
+
+    server.stop();
+    if (srv_thread.joinable()) {
+        srv_thread.join();
+    }
+    router.set_traffic_manager(nullptr);
+    std::cout << "  Served /api/health, /api/route, /api/traffic, and index.html over native C++20 sockets\n";
+}
 
 int main(int argc, char* argv[]) {
     const std::string graph_path = (argc > 1) ? argv[1] : "../data/graph.bin";
@@ -586,6 +665,7 @@ int main(int argc, char* argv[]) {
     test_ch_binary_serialization(jaipur);
     test_live_traffic_simulation(jaipur, kdtree, router);
     test_customizable_ch(jaipur, kdtree, router);
+    test_native_http_server(jaipur, kdtree, router);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

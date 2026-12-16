@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <queue>
@@ -63,6 +64,7 @@ private:
     ContractionHierarchy ch_time;
     ContractionHierarchy ch_dist;
     mutable CustomizableCH cch;
+    mutable std::mutex cch_mtx;
     mutable uint64_t customized_traffic_version = std::numeric_limits<uint64_t>::max();
     mutable RoutingMode customized_mode = RoutingMode::FASTEST_TIME;
 
@@ -756,13 +758,14 @@ private:
  }
 
  void ensure_cch_customized(RoutingMode mode) const {
-     const uint64_t cur_ver = (traffic_mgr != nullptr) ? traffic_mgr->version() : 0;
-     if (cur_ver != customized_traffic_version || mode != customized_mode) {
-         cch.customize(graph, traffic_mgr, mode == RoutingMode::FASTEST_TIME);
-         customized_traffic_version = cur_ver;
-         customized_mode = mode;
-     }
- }
+        std::lock_guard<std::mutex> lock(cch_mtx);
+        const uint64_t cur_ver = (traffic_mgr != nullptr) ? traffic_mgr->version() : 0;
+        if (cur_ver != customized_traffic_version || mode != customized_mode) {
+            cch.customize(graph, traffic_mgr, mode == RoutingMode::FASTEST_TIME);
+            customized_traffic_version = cur_ver;
+            customized_mode = mode;
+        }
+    }
 
 public:
     explicit Router(

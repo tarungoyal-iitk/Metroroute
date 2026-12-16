@@ -4,6 +4,8 @@
 #include "ContractionHierarchy.hpp"
 #include "TrafficManager.hpp"
 #include "Router.hpp"
+#include "HttpServer.hpp"
+#include <sstream>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -252,7 +254,8 @@ std::vector<Node> build_polyline(
     return polyline;
 }
 
-void print_geojson_multistop(
+void write_geojson_multistop(
+    std::ostream& out,
     const Graph& graph,
     const KDTree& kdtree,
     const Router& router,
@@ -264,7 +267,7 @@ void print_geojson_multistop(
     bool optimize_order
 ) {
     if (waypoints.size() < 2) {
-        std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{\"found\":false},\"features\":[]}" << std::endl;
+        out << "{\"type\":\"FeatureCollection\",\"properties\":{\"found\":false},\"features\":[]}" << std::endl;
         return;
     }
 
@@ -378,8 +381,8 @@ void print_geojson_multistop(
     auto t1 = std::chrono::high_resolution_clock::now();
     double latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
-    std::cout << std::fixed << std::setprecision(7);
-    std::cout << "{\"type\":\"FeatureCollection\",\"properties\":{"
+    out << std::fixed << std::setprecision(7);
+    out << "{\"type\":\"FeatureCollection\",\"properties\":{"
               << "\"found\":" << (found ? "true" : "false") << ","
               << "\"algorithm\":\"" << algo << "\","
               << "\"mode\":\"" << mode_str << "\","
@@ -389,20 +392,20 @@ void print_geojson_multistop(
               << "\"waypoint_order\":[";
 
     for (size_t i = 0; i < order.size(); ++i) {
-        std::cout << order[i];
+        out << order[i];
         if (i + 1 < order.size()) {
-            std::cout << ",";
+            out << ",";
         }
     }
 
-    std::cout << "],"
+    out << "],"
               << "\"distance_m\":" << (found ? routes[0].total_distance_m : 0.0) << ","
               << "\"time_s\":" << (found ? routes[0].total_time_s : 0.0) << ","
               << "\"turn_penalty_s\":" << (found ? routes[0].total_turn_penalty_s : 0.0) << "," ;
 
               const CHStats& active_ch = router.get_ch_stats(mode);
 
-    std::cout << "\"nodes_explored\":" << total_states_explored << ","
+    out << "\"nodes_explored\":" << total_states_explored << ","
               << "\"explored_fwd_count\":" << combined_explored_fwd.size() << ","
               << "\"explored_bwd_count\":" << combined_explored_bwd.size() << ","
               << "\"total_nodes\":" << graph.edges.size() << ","
@@ -426,7 +429,7 @@ void print_geojson_multistop(
                 : ("Alternative " + std::to_string(r));
         }
 
-        std::cout << "{\"index\":" << r << ","
+        out << "{\"index\":" << r << ","
                   << "\"label\":\"" << label << "\","
                   << "\"distance_m\":" << std::setprecision(2) << routes[r].total_distance_m << ","
                   << "\"time_s\":" << routes[r].total_time_s << ","
@@ -438,42 +441,42 @@ void print_geojson_multistop(
                   << "\"directions\":[";
 
         for (size_t i = 0; i < all_steps[r].size(); ++i) {
-            std::cout << "{\"maneuver\":\"" << json_escape(all_steps[r][i].maneuver) << "\","
+            out << "{\"maneuver\":\"" << json_escape(all_steps[r][i].maneuver) << "\","
                       << "\"icon\":\"" << json_escape(all_steps[r][i].icon) << "\","
                       << "\"street\":\"" << json_escape(all_steps[r][i].street) << "\","
                       << "\"distance_m\":" << std::setprecision(1) << all_steps[r][i].distance_m << ","
                       << "\"time_s\":" << all_steps[r][i].time_s << "}";
             if (i + 1 < all_steps[r].size()) {
-                std::cout << ",";
+                out << ",";
             }
         }
-        std::cout << std::setprecision(7) << "]}";
+        out << std::setprecision(7) << "]}";
         if (r + 1 < routes.size()) {
-            std::cout << ",";
+            out << ",";
         }
     }
 
-    std::cout << "]},\"features\":[";
+    out << "]},\"features\":[";
 
     if (found) {
         for (size_t r = 0; r < routes.size(); ++r) {
             if (polylines[r].empty()) {
                 continue;
             }
-            std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\",\"route_index\":" << r
+            out << "{\"type\":\"Feature\",\"properties\":{\"role\":\"route\",\"route_index\":" << r
                       << "},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[";
             for (size_t i = 0; i < polylines[r].size(); ++i) {
-                std::cout << "[" << polylines[r][i].lon << "," << polylines[r][i].lat << "]";
+                out << "[" << polylines[r][i].lon << "," << polylines[r][i].lat << "]";
                 if (i + 1 < polylines[r].size()) {
-                    std::cout << ",";
+                    out << ",";
                 }
             }
-            std::cout << "]}},";
+            out << "]}},";
         }
 
         for (size_t s = 0; s < order.size(); ++s) {
             uint32_t nid = wp_nodes[order[s]];
-            std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"waypoint\",\"stop_number\":"
+            out << "{\"type\":\"Feature\",\"properties\":{\"role\":\"waypoint\",\"stop_number\":"
                       << (s + 1) << ",\"total_stops\":" << order.size()
                       << ",\"original_index\":" << order[s]
                       << "},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
@@ -483,32 +486,49 @@ void print_geojson_multistop(
         const auto& landmarks = router.get_landmark_nodes();
         for (size_t k = 0; k < landmarks.size(); ++k) {
             const Node& lm = graph.nodes[landmarks[k]];
-            std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"landmark\",\"landmark_index\":"
+            out << "{\"type\":\"Feature\",\"properties\":{\"role\":\"landmark\",\"landmark_index\":"
                       << (k + 1) << "},\"geometry\":{\"type\":\"Point\",\"coordinates\":["
                       << lm.lon << "," << lm.lat << "]}},";
         }
 
-        std::cout << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
+        out << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
         for (size_t i = 0; i < combined_explored_fwd.size(); ++i) {
             const Node& node = graph.nodes[combined_explored_fwd[i]];
-            std::cout << "[" << node.lon << "," << node.lat << "]";
+            out << "[" << node.lon << "," << node.lat << "]";
             if (i + 1 < combined_explored_fwd.size()) {
-                std::cout << ",";
+                out << ",";
             }
         }
-        std::cout << "]}},"
+        out << "]}},"
                   << "{\"type\":\"Feature\",\"properties\":{\"role\":\"explored_backward\"},\"geometry\":{\"type\":\"MultiPoint\",\"coordinates\":[";
         for (size_t i = 0; i < combined_explored_bwd.size(); ++i) {
             const Node& node = graph.nodes[combined_explored_bwd[i]];
-            std::cout << "[" << node.lon << "," << node.lat << "]";
+            out << "[" << node.lon << "," << node.lat << "]";
             if (i + 1 < combined_explored_bwd.size()) {
-                std::cout << ",";
+                out << ",";
             }
         }
-        std::cout << "]}}";
+        out << "]}}";
     }
 
-    std::cout << "]}" << std::endl;
+    out << "]}" << std::endl;
+}
+
+void print_geojson_multistop(
+    const Graph& graph,
+    const KDTree& kdtree,
+    const Router& router,
+    const TrafficManager& traffic,
+    const std::vector<Node>& waypoints,
+    const std::string& algo,
+    const std::string& mode_str,
+    bool use_turn_penalties,
+    bool optimize_stops
+) {
+    write_geojson_multistop(
+        std::cout, graph, kdtree, router, traffic,
+        waypoints, algo, mode_str, use_turn_penalties, optimize_stops
+    );
 }
 
 int main(int argc, char* argv[]) {
@@ -518,12 +538,22 @@ int main(int argc, char* argv[]) {
         : "../data/graph.bin";
 
     bool serve_mode = false;
+    bool http_mode = false;
+    uint16_t http_port = 8000;
+    std::string web_dir = "../web";
     bool rebuild_ch = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--serve") {
-         serve_mode = true;
+            serve_mode = true;
+        } else if (arg == "--http") {
+            http_mode = true;
+            if (i + 1 < argc && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) {
+                http_port = static_cast<uint16_t>(std::stoi(argv[++i]));
+            }
+        } else if (arg == "--web-dir" && i + 1 < argc) {
+            web_dir = argv[++i];
         } else if (arg == "--rebuild-ch") {
             rebuild_ch = true;
         } else if (arg == "--graph" && i + 1 < argc) {
@@ -531,8 +561,7 @@ int main(int argc, char* argv[]) {
         } else {
             positional.push_back(std::move(arg));
         }
-    }
-
+    }   
     if (!serve_mode && positional.size() == 1) {
         graph_path = positional[0];
     }
@@ -547,6 +576,33 @@ int main(int argc, char* argv[]) {
     Router router(jaipur, ch_cache_path, rebuild_ch);
     TrafficManager traffic(jaipur);
     router.set_traffic_manager(&traffic);
+
+       if (http_mode) {
+        auto route_cb = [&](
+            const std::vector<Node>& wps,
+            const std::string& algo,
+            const std::string& mode,
+            bool use_turns,
+            bool optimize
+        ) -> std::string {
+            std::ostringstream oss;
+            write_geojson_multistop(
+                oss, jaipur, kdtree, router, traffic,
+                wps, algo, mode, use_turns, optimize
+            );
+            return oss.str();
+        };
+
+        HttpServer server(jaipur, kdtree, router, traffic, route_cb, web_dir, http_port);
+        if (!server.start()) {
+            std::cerr << "Failed to bind HTTP server on port " << http_port << "\n";
+            return 1;
+        }
+        std::cout << "MetroRoute Native C++20 HTTP Server listening on http://localhost:"
+                  << server.bound_port() << " (" << server.worker_count() << " worker threads)\n";
+        server.serve_forever();
+        return 0;
+    }
 
     if (serve_mode) {
         std::string cmd;
