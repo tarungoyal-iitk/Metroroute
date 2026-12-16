@@ -208,9 +208,10 @@ void run_benchmarks(const Graph& jaipur, const KDTree& kdtree, const Router& rou
     } else {
         std::cout << "CCH Topology: Built in " << cchs.topology_build_ms << " ms | ";
     }
-    std::cout << "Customize: " << cchs.last_customize_ms << " ms ("
+    std::cout << "Parallel Customize (" << cchs.worker_threads << " threads, "
+              << cchs.parallel_levels << " DAG levels): " << cchs.last_customize_ms << " ms ("
               << cchs.lower_triangles << " triangles, "
-              << cchs.shortcut_arcs << " shortcuts)\n";         
+              << cchs.shortcut_arcs << " shortcuts)\n";        
 }
 
 

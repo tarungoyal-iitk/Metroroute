@@ -3,18 +3,24 @@
 #include "Graph.hpp"
 #include "TrafficManager.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <queue>
 #include <span>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -28,6 +34,8 @@ struct CCHStats {
     size_t lower_triangles = 0;
     size_t archive_bytes = 0;
     uint32_t max_up_degree = 0;
+    uint32_t worker_threads = 1;
+    uint32_t parallel_levels = 0;
     bool loaded_from_mmap = false;
 };
 
@@ -95,6 +103,98 @@ private:
         }
     };
 
+    struct ParallelPool {
+        std::mutex mtx;
+        std::condition_variable cv_start;
+        std::condition_variable cv_done;
+        std::vector<std::jthread> threads;
+        std::function<void(size_t)> task_fn;
+        size_t total_workers = 1;
+        std::atomic<size_t> active_workers{0};
+        std::atomic<uint64_t> generation{0};
+        std::atomic<bool> stop{false};
+
+        explicit ParallelPool(size_t requested_threads = 0) {
+            const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+            total_workers = (requested_threads > 0)
+                ? requested_threads
+                : std::min<size_t>(8, hw);
+            if (total_workers > 1) {
+                threads.reserve(total_workers - 1);
+                for (size_t tid = 1; tid < total_workers; ++tid) {
+                    threads.emplace_back([this, tid]() { worker_loop(tid); });
+                }
+            }
+        }
+
+        ~ParallelPool() {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                stop.store(true, std::memory_order_release);
+                generation.fetch_add(1, std::memory_order_release);
+            }
+            cv_start.notify_all();
+        }
+
+        void worker_loop(size_t tid) {
+            uint64_t my_gen = 0;
+            while (true) {
+                uint32_t spins = 0;
+                while (generation.load(std::memory_order_acquire) == my_gen &&
+                       !stop.load(std::memory_order_acquire)) {
+                    if (++spins < 4000) {
+                        std::this_thread::yield();
+                    } else {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv_start.wait(lock, [&]() {
+                            return stop.load(std::memory_order_acquire) ||
+                                   generation.load(std::memory_order_acquire) != my_gen;
+                        });
+                        break;
+                    }
+                }
+                if (stop.load(std::memory_order_acquire)) {
+                    return;
+                }
+                my_gen = generation.load(std::memory_order_acquire);
+                task_fn(tid);
+
+                if (active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    cv_done.notify_one();
+                }
+            }
+        }
+
+        template <typename Fn>
+        void run(Fn&& fn) {
+            if (total_workers <= 1) {
+                fn(0);
+                return;
+            }
+            task_fn = std::forward<Fn>(fn);
+            active_workers.store(total_workers - 1, std::memory_order_release);
+            generation.fetch_add(1, std::memory_order_release);
+            cv_start.notify_all();
+
+            fn(0);
+
+            uint32_t spins = 0;
+            while (active_workers.load(std::memory_order_acquire) != 0) {
+                if (++spins < 4000) {
+                    std::this_thread::yield();
+                } else {
+                    std::unique_lock<std::mutex> lock(mtx);
+                    cv_done.wait(lock, [&]() {
+                        return active_workers.load(std::memory_order_acquire) == 0;
+                    });
+                    break;
+                }
+            }
+            task_fn = nullptr;
+        }
+    };
+
     struct QueryScratch {
         std::vector<float> dist_f;
         std::vector<float> dist_b;
@@ -139,7 +239,6 @@ private:
     uint32_t num_arcs = 0;
     uint64_t cached_checksum = 0;
 
-    // Owned storage (used when topology is built in RAM)
     std::vector<uint32_t> rank_vec;
     std::vector<uint32_t> up_offsets_vec;
     std::vector<uint32_t> arc_from_vec;
@@ -150,10 +249,8 @@ private:
     std::vector<uint32_t> down_orig_edges_vec;
     std::vector<LowerTriangle> triangles_vec;
 
-    // Zero-copy mmap backing (used when loaded from .cch archive)
     MappedRegion mapped;
 
-    // Unified read-only views pointing to either RAM vectors or mmap pages
     std::span<const uint32_t> rank;
     std::span<const uint32_t> up_offsets;
     std::span<const uint32_t> arc_from;
@@ -164,7 +261,11 @@ private:
     std::span<const uint32_t> down_orig_edges;
     std::span<const LowerTriangle> triangles;
 
-    // Metric-dependent weights (updated in ~30 ms on traffic changes)
+    // Cache-aligned, node-level sorted triangles for register-accumulated parallel customization
+    std::vector<uint32_t> level_tri_offsets;
+    std::vector<LowerTriangle> scheduled_tris;
+    mutable std::unique_ptr<ParallelPool> pool;
+
     std::vector<float> up_w;
     std::vector<float> down_w;
     std::vector<uint32_t> up_mid;
@@ -228,6 +329,76 @@ private:
         triangles = triangles_vec;
     }
 
+    void build_parallel_schedule() {
+        const size_t num_tris = triangles.size();
+        level_tri_offsets.clear();
+        scheduled_tris.clear();
+        if (num_tris == 0 || num_nodes == 0 || num_arcs == 0) {
+            stats_.parallel_levels = 0;
+            return;
+        }
+
+        // Compute node contraction levels in ascending rank order
+        std::vector<uint32_t> order(num_nodes);
+        for (uint32_t u = 0; u < num_nodes; ++u) {
+            order[rank[u]] = u;
+        }
+
+        std::vector<uint32_t> node_level(num_nodes, 0);
+        uint32_t max_lvl = 0;
+        for (uint32_t s = 0; s < num_nodes; ++s) {
+            const uint32_t u = order[s];
+            const uint32_t next_lvl = node_level[u] + 1;
+            for (uint32_t arc = up_offsets[u]; arc < up_offsets[u + 1]; ++arc) {
+                const uint32_t v = arc_to[arc];
+                if (next_lvl > node_level[v]) {
+                    node_level[v] = next_lvl;
+                    if (next_lvl > max_lvl) {
+                        max_lvl = next_lvl;
+                    }
+                }
+            }
+        }
+
+        // Bucket triangles by node_level[a] where a = arc_from[tri.arc_ab]
+        level_tri_offsets.assign(static_cast<size_t>(max_lvl) + 2, 0);
+        for (size_t i = 0; i < num_tris; ++i) {
+            const uint32_t a = arc_from[triangles[i].arc_ab];
+            ++level_tri_offsets[node_level[a] + 1];
+        }
+        for (uint32_t lvl = 0; lvl <= max_lvl; ++lvl) {
+            level_tri_offsets[lvl + 1] += level_tri_offsets[lvl];
+        }
+
+        scheduled_tris.resize(num_tris);
+        std::vector<uint32_t> cursor(
+            level_tri_offsets.begin(),
+            level_tri_offsets.begin() + static_cast<std::ptrdiff_t>(max_lvl) + 1
+        );
+        for (size_t i = 0; i < num_tris; ++i) {
+            const LowerTriangle& tri = triangles[i];
+            const uint32_t lvl = node_level[arc_from[tri.arc_ab]];
+            scheduled_tris[cursor[lvl]++] = tri;
+        }
+
+        // Sort each level's triangles by target arc_ab so all updates to an arc are contiguous
+        for (uint32_t lvl = 0; lvl <= max_lvl; ++lvl) {
+            const uint32_t begin = level_tri_offsets[lvl];
+            const uint32_t end = level_tri_offsets[lvl + 1];
+            if (end - begin > 1) {
+                std::sort(
+                    scheduled_tris.begin() + begin,
+                    scheduled_tris.begin() + end,
+                    [](const LowerTriangle& lhs, const LowerTriangle& rhs) noexcept {
+                        return lhs.arc_ab < rhs.arc_ab;
+                    }
+                );
+            }
+        }
+
+        stats_.parallel_levels = max_lvl;
+    }
+
     uint32_t find_arc(uint32_t u, uint32_t v) const noexcept {
         const uint32_t begin = up_offsets[u];
         const uint32_t end = up_offsets[u + 1];
@@ -250,6 +421,43 @@ private:
             return e.travel_time_s * mult;
         }
         return e.distance_m;
+    }
+
+    void relax_sorted_slice(uint32_t begin, uint32_t end) noexcept {
+        uint32_t i = begin;
+        while (i < end) {
+            const uint32_t arc = scheduled_tris[i].arc_ab;
+            float best_up = up_w[arc];
+            uint32_t mid_up = NONE;
+            float best_dn = down_w[arc];
+            uint32_t mid_dn = NONE;
+
+            uint32_t j = i;
+            do {
+                const LowerTriangle& tri = scheduled_tris[j];
+                const float cand_up = down_w[tri.arc_xa] + up_w[tri.arc_xb];
+                if (cand_up < best_up) {
+                    best_up = cand_up;
+                    mid_up = tri.x;
+                }
+                const float cand_dn = down_w[tri.arc_xb] + up_w[tri.arc_xa];
+                if (cand_dn < best_dn) {
+                    best_dn = cand_dn;
+                    mid_dn = tri.x;
+                }
+                ++j;
+            } while (j < end && scheduled_tris[j].arc_ab == arc);
+
+            if (mid_up != NONE) {
+                up_w[arc] = best_up;
+                up_mid[arc] = mid_up;
+            }
+            if (mid_dn != NONE) {
+                down_w[arc] = best_dn;
+                down_mid[arc] = mid_dn;
+            }
+            i = j;
+        }
     }
 
     void unpack_arc(uint32_t arc_id, bool is_up, std::vector<uint32_t>& out_edges) const {
@@ -294,7 +502,10 @@ public:
         std::vector<uint32_t> unpacked_edges;
     };
 
-    CustomizableCH() = default;
+    CustomizableCH() : pool(std::make_unique<ParallelPool>()) {
+        stats_.worker_threads = static_cast<uint32_t>(pool->total_workers);
+    }
+
     CustomizableCH(const CustomizableCH&) = delete;
     CustomizableCH& operator=(const CustomizableCH&) = delete;
 
@@ -307,7 +518,9 @@ public:
         num_nodes = static_cast<uint32_t>(graph.nodes.size());
         num_edges_cached = static_cast<uint32_t>(graph.edges.size());
         cached_checksum = compute_graph_checksum(graph);
+        const uint32_t saved_workers = stats_.worker_threads;
         stats_ = CCHStats{};
+        stats_.worker_threads = saved_workers;
 
         if (num_nodes == 0) {
             return;
@@ -433,7 +646,6 @@ public:
             up_adj[u].shrink_to_fit();
         }
 
-        // Bind early so find_arc() works during edge mapping and triangle enumeration
         up_offsets = up_offsets_vec;
         arc_to = arc_to_vec;
 
@@ -519,6 +731,7 @@ public:
         }
 
         bind_owned_views();
+        build_parallel_schedule();
 
         const auto t1 = std::chrono::high_resolution_clock::now();
         stats_.topology_build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -661,8 +874,12 @@ public:
             static_cast<size_t>(hdr.num_triangles)
         );
 
-        const auto t1 = std::chrono::high_resolution_clock::now();
+        const uint32_t saved_workers = stats_.worker_threads;
         stats_ = CCHStats{};
+        stats_.worker_threads = saved_workers;
+        build_parallel_schedule();
+
+        const auto t1 = std::chrono::high_resolution_clock::now();
         stats_.topology_mmap_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         stats_.total_arcs = num_arcs;
         stats_.shortcut_arcs = static_cast<size_t>(hdr.shortcut_arcs);
@@ -676,55 +893,100 @@ public:
     void customize(
         const Graph& graph,
         const TrafficManager* traffic_mgr,
-        bool fastest_time = true
+        bool fastest_time = true,
+        bool force_single_thread = false
     ) {
         const auto t0 = std::chrono::high_resolution_clock::now();
         constexpr float INF = std::numeric_limits<float>::infinity();
 
-        up_w.assign(num_arcs, INF);
-        down_w.assign(num_arcs, INF);
-        up_mid.assign(num_arcs, NONE);
-        down_mid.assign(num_arcs, NONE);
-        up_orig_best.assign(num_arcs, NONE);
-        down_orig_best.assign(num_arcs, NONE);
+        up_w.resize(num_arcs);
+        down_w.resize(num_arcs);
+        up_mid.resize(num_arcs);
+        down_mid.resize(num_arcs);
+        up_orig_best.resize(num_arcs);
+        down_orig_best.resize(num_arcs);
 
-        for (uint32_t arc = 0; arc < num_arcs; ++arc) {
-            for (uint32_t idx = up_orig_offsets[arc]; idx < up_orig_offsets[arc + 1]; ++idx) {
-                const uint32_t e = up_orig_edges[idx];
-                const float w = edge_weight(graph, traffic_mgr, e, fastest_time);
-                if (w < up_w[arc]) {
-                    up_w[arc] = w;
-                    up_orig_best[arc] = e;
+        std::fill(up_mid.begin(), up_mid.end(), NONE);
+        std::fill(down_mid.begin(), down_mid.end(), NONE);
+
+        const size_t W = (!force_single_thread && pool) ? pool->total_workers : 1;
+
+        auto init_arc_range = [&](uint32_t start_arc, uint32_t end_arc) {
+            for (uint32_t arc = start_arc; arc < end_arc; ++arc) {
+                float best_up = INF;
+                uint32_t best_up_e = NONE;
+                for (uint32_t idx = up_orig_offsets[arc]; idx < up_orig_offsets[arc + 1]; ++idx) {
+                    const uint32_t e = up_orig_edges[idx];
+                    const float w = edge_weight(graph, traffic_mgr, e, fastest_time);
+                    if (w < best_up) {
+                        best_up = w;
+                        best_up_e = e;
+                    }
                 }
-            }
-            for (uint32_t idx = down_orig_offsets[arc]; idx < down_orig_offsets[arc + 1]; ++idx) {
-                const uint32_t e = down_orig_edges[idx];
-                const float w = edge_weight(graph, traffic_mgr, e, fastest_time);
-                if (w < down_w[arc]) {
-                    down_w[arc] = w;
-                    down_orig_best[arc] = e;
+                up_w[arc] = best_up;
+                up_orig_best[arc] = best_up_e;
+
+                float best_dn = INF;
+                uint32_t best_dn_e = NONE;
+                for (uint32_t idx = down_orig_offsets[arc]; idx < down_orig_offsets[arc + 1]; ++idx) {
+                    const uint32_t e = down_orig_edges[idx];
+                    const float w = edge_weight(graph, traffic_mgr, e, fastest_time);
+                    if (w < best_dn) {
+                        best_dn = w;
+                        best_dn_e = e;
+                    }
                 }
+                down_w[arc] = best_dn;
+                down_orig_best[arc] = best_dn_e;
             }
+        };
+
+        if (W <= 1 || num_arcs < 2048) {
+            init_arc_range(0, num_arcs);
+        } else {
+            pool->run([&](size_t tid) {
+                const uint32_t a0 = static_cast<uint32_t>((static_cast<uint64_t>(num_arcs) * tid) / W);
+                const uint32_t a1 = static_cast<uint32_t>((static_cast<uint64_t>(num_arcs) * (tid + 1)) / W);
+                init_arc_range(a0, a1);
+            });
         }
 
-        for (const LowerTriangle& tri : triangles) {
-            const float d_ax = down_w[tri.arc_xa];
-            const float u_xb = up_w[tri.arc_xb];
-            if (std::isfinite(d_ax) && std::isfinite(u_xb)) {
-                const float cand_up = d_ax + u_xb;
-                if (cand_up < up_w[tri.arc_ab]) {
-                    up_w[tri.arc_ab] = cand_up;
-                    up_mid[tri.arc_ab] = tri.x;
-                }
+        const uint32_t max_lvl = stats_.parallel_levels;
+        if (W <= 1 || scheduled_tris.empty()) {
+            for (uint32_t lvl = 0; lvl <= max_lvl && lvl + 1 < level_tri_offsets.size(); ++lvl) {
+                relax_sorted_slice(level_tri_offsets[lvl], level_tri_offsets[lvl + 1]);
             }
-
-            const float d_bx = down_w[tri.arc_xb];
-            const float u_xa = up_w[tri.arc_xa];
-            if (std::isfinite(d_bx) && std::isfinite(u_xa)) {
-                const float cand_down = d_bx + u_xa;
-                if (cand_down < down_w[tri.arc_ab]) {
-                    down_w[tri.arc_ab] = cand_down;
-                    down_mid[tri.arc_ab] = tri.x;
+        } else {
+            for (uint32_t lvl = 0; lvl <= max_lvl; ++lvl) {
+                const uint32_t begin = level_tri_offsets[lvl];
+                const uint32_t end = level_tri_offsets[lvl + 1];
+                const uint32_t count = end - begin;
+                if (count == 0) {
+                    continue;
+                }
+                if (count < 4096) {
+                    relax_sorted_slice(begin, end);
+                } else {
+                    pool->run([&](size_t tid) {
+                        uint32_t s0 = begin + static_cast<uint32_t>((static_cast<uint64_t>(count) * tid) / W);
+                        uint32_t s1 = begin + static_cast<uint32_t>((static_cast<uint64_t>(count) * (tid + 1)) / W);
+                        // Snap slice boundaries to arc_ab group boundaries so no two threads ever write to the same arc
+                        if (tid > 0 && s0 < end) {
+                            const uint32_t prev_arc = scheduled_tris[s0 - 1].arc_ab;
+                            while (s0 < end && scheduled_tris[s0].arc_ab == prev_arc) {
+                                ++s0;
+                            }
+                        }
+                        if (tid + 1 < W && s1 < end) {
+                            const uint32_t prev_arc = scheduled_tris[s1 - 1].arc_ab;
+                            while (s1 < end && scheduled_tris[s1].arc_ab == prev_arc) {
+                                ++s1;
+                            }
+                        }
+                        if (s0 < s1) {
+                            relax_sorted_slice(s0, s1);
+                        }
+                    });
                 }
             }
         }
@@ -945,6 +1207,9 @@ public:
     const CCHStats& stats() const noexcept {
         return stats_;
     }
+
+    const std::vector<float>& up_weights() const noexcept { return up_w; }
+    const std::vector<float>& down_weights() const noexcept { return down_w; }
 };
 
 using CCHQueryResult = CustomizableCH::CCHQueryResult;

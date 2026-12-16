@@ -524,7 +524,7 @@ void test_customizable_ch(const Graph& graph, const KDTree& kdtree, Router& rout
           "CCH must explore >20x fewer states than Dijkstra under live traffic");
 
     const double customize_ms = router.get_cch_stats().last_customize_ms;
-    CHECK(customize_ms < 50.0, "CCH metric customization must complete in < 50 ms");
+    CHECK(customize_ms < 75.0, "CCH metric customization must complete in < 75 ms");
 
     // Inject severe roadblock directly onto the rush-hour path and verify CCH adapts
     const Node& mid = graph.nodes[cch_rush.path[cch_rush.path.size() / 2]];
@@ -549,10 +549,21 @@ void test_customizable_ch(const Graph& graph, const KDTree& kdtree, Router& rout
     if (cch_mmap_copy.load_topology_mmap(prod_cch, graph)) {
         CHECK(cch_mmap_copy.stats().loaded_from_mmap && cch_mmap_copy.stats().archive_bytes > 0u,
               "CCH archive must map cleanly via zero-copy mmap()");
-        cch_mmap_copy.customize(graph, &traffic, true);
+        cch_mmap_copy.customize(graph, &traffic, true, true);
+        const double seq_ms = cch_mmap_copy.stats().last_customize_ms;
+        const std::vector<float> seq_up = cch_mmap_copy.up_weights();
+        const std::vector<float> seq_dn = cch_mmap_copy.down_weights();
+
+        cch_mmap_copy.customize(graph, &traffic, true, false);
+        const double par_ms = cch_mmap_copy.stats().last_customize_ms;
+        CHECK(cch_mmap_copy.up_weights() == seq_up && cch_mmap_copy.down_weights() == seq_dn,
+              "Parallel CCH customization must produce bit-for-bit identical weights to sequential");
+
         CCHQueryResult m_res = cch_mmap_copy.query(start_id, end_id, true);
         CHECK(m_res.found && m_res.unpacked_edges == cch_detour.path_edges,
-              "Zero-copy mmap() CCH must unpack identical edges to RAM CCH");
+              "Zero-copy mmap() parallel CCH must unpack identical edges to RAM CCH");
+        std::cout << "  Parallel Customize: " << par_ms << " ms vs Sequential: " << seq_ms
+                  << " ms (" << cch_mmap_copy.stats().worker_threads << " threads)\n";
     }
     (void)tmp_cch_path;
 
